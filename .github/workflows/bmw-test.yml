@@ -1,7 +1,7 @@
-name: BMW diagnostic APK
+name: BMW TEST 02 - KeepAlive
 on:
   push:
-    branches: [bmw-test-01]
+    branches: [bmw-test-02]
   workflow_dispatch:
 permissions:
   contents: read
@@ -24,7 +24,7 @@ jobs:
             -v "$PWD:/src" -w /src/slipstream-android \
             -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
-            slipstream-android-build gradle --no-daemon :slipstream:assembleRelease
+            slipstream-android-build bash -ec 'cd /src; cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; cd slipstream-android; gradle --no-daemon :slipstream:assembleRelease'
       - name: Verify APK signature
         run: |
           docker run --rm -v "$PWD:/src" -w /src slipstream-android-build \
@@ -32,6 +32,6 @@ jobs:
             target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
       - uses: actions/upload-artifact@v7
         with:
-          name: Slipstream-BMW-TEST01
+          name: Slipstream-BMW-TEST02
           path: target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
           if-no-files-found: error
