@@ -70,4 +70,32 @@ patch("screen/tx/screen_tx_session.rs", [
     ('debug!("Writing AVCC config now");',
      'log::info!("BMW TEST 05 writing AVCC config");'),
 ])
-print(f"BMW TEST 05 legacy screen keepalive and diagnostics applied to {REV}")
+patch("screen/tx/screen_tx_session.rs", [
+    ("    keep_alive_interval: Duration,\n    last_keepalive: Instant,",
+     "    keep_alive_interval: Duration,\n    keep_alive_stats: bool,\n    last_keepalive: Instant,"),
+    ("            keep_alive_interval,\n            last_keepalive: Instant::now(),",
+     "            keep_alive_interval,\n            keep_alive_stats: true,\n            last_keepalive: Instant::now(),"),
+    ("    fn close(&mut self) {",
+     "    pub fn set_keep_alive_stats(&mut self, enabled: bool) {\n        self.keep_alive_stats = enabled;\n    }\n\n    fn close(&mut self) {"),
+    ("sink.write(ScreenFrame::keep_alive())?;\n            log::info!(\"BMW TEST 04 legacy screen keepalive queued: {} frames\", stats.sent_frames_avg);",
+     "if self.keep_alive_stats {\n                sink.write(ScreenFrame::keep_alive_with_stats(&stats))?;\n                log::info!(\"BMW TEST 07 screen stats keepalive queued: {} frames\", stats.sent_frames_avg);\n            } else {\n                sink.write(ScreenFrame::keep_alive())?;\n                log::info!(\"BMW TEST 04 legacy screen keepalive queued: {} frames\", stats.sent_frames_avg);\n            }"),
+])
+patch("carplay_tx/transmitter_impl.rs", [
+    ("let (session, sink) = ScreenTransmitSession::new(",
+     "let (mut session, sink) = ScreenTransmitSession::new("),
+    ("        let display_uuid = display.uuid.clone();",
+     "        let display_uuid = display.uuid.clone();\n        let stats = self.streams.info.as_ref().map(|info| info.keep_alive_send_stats_as_body).unwrap_or(true);\n        session.set_keep_alive_stats(stats);\n        info!(\"BMW TEST 07 screen keepalive stats advertised: {stats}\");"),
+    ("            player_pair,\n        )\n        .unwrap();",
+     "            player_pair,\n        )?;"),
+])
+patch("rtp/record/rtp_session_tx.rs", [
+    ("    recorder_sink: Option<AudioRecorderBox<E::Sample>>,",
+     "    recorder_sink: Option<AudioRecorderBox<E::Sample>>,\n    sent_packets: u64,"),
+    ("            recorder_sink: Some(recoder),",
+     "            recorder_sink: Some(recoder),\n            sent_packets: 0,"),
+    ("            let ret = recorder.drain(move |batch| {",
+     "            let sent_packets = &mut self.sent_packets;\n            let ret = recorder.drain(move |batch| {"),
+    ("                    Ok(n) if n < packets_prepared => warn!(\"Lost some outgoing RTP packets from batch: sent {n}/{packets_prepared}\"),\n                    Err(err) => warn!(\"Lost outgoing RTP packets due to UDP error: {err}\"),\n                    _ => trace!(\"Sent {packets_prepared} RTP packets\"),",
+     "                    Ok(n) => {\n                        if n < packets_prepared {\n                            warn!(\"Lost some outgoing RTP packets from batch: sent {n}/{packets_prepared}\");\n                        }\n                        let previous = *sent_packets;\n                        *sent_packets += n as u64;\n                        if n > 0 && (previous == 0 || previous / 128 != *sent_packets / 128) {\n                            log::info!(\"BMW TEST 07 RTP audio packets sent: {}\", *sent_packets);\n                        }\n                    }\n                    Err(err) => warn!(\"Lost outgoing RTP packets due to UDP error: {err}\"),"),
+])
+print(f"BMW TEST 07 negotiated keepalive and RTP diagnostics applied to {REV}")
