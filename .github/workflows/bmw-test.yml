@@ -1,7 +1,7 @@
-name: BMW TEST 05 - Screen and iAP2 diagnostics
+name: BMW TEST 06 - iAP2 tunnel keepalive
 on:
   push:
-    branches: [bmw-test-05]
+    branches: [bmw-test-06]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,10 +29,10 @@ jobs:
         run: |
           set -euo pipefail
           unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
-          for marker in "BMW TEST 03 UDP ping sent" "BMW TEST 03 RTSP feedback request" "BMW TEST 03 timing reply sent" "BMW TEST 04 legacy screen keepalive queued" "BMW TEST 05 writing AVCC config" "BMW TEST 05 iAP2 tunnel -> accessory"; do
+          for marker in "BMW TEST 03 UDP ping sent" "BMW TEST 03 RTSP feedback request" "BMW TEST 03 timing reply sent" "BMW TEST 04 legacy screen keepalive queued" "BMW TEST 05 writing AVCC config" "BMW TEST 05 iAP2 tunnel -> accessory" "BMW TEST 06: iAP2 tunnel keepalive enabled"; do
             grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
           done
-          echo "Native BMW TEST 05 diagnostics verified in APK"
+          echo "Native BMW TEST 06 diagnostics verified in APK"
       - name: Verify APK signature
         run: |
           docker run --rm -v "$PWD:/src" -w /src slipstream-android-build \
@@ -40,6 +40,6 @@ jobs:
             target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
       - uses: actions/upload-artifact@v7
         with:
-          name: Slipstream-BMW-TEST05
+          name: Slipstream-BMW-TEST06
           path: target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
           if-no-files-found: error
