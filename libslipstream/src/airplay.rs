@@ -6,6 +6,7 @@ use std::time::Duration;
 use bytes::BytesMut;
 use deku::prelude::*;
 
+use catplay_carplay::audio::{AudioRecorder, AudioSinkBox};
 use catplay_carplay::carplay_tx::{
     AirPlayTransmitter, AirPlayTransmitterBootstrap, AirPlayTransmitterProxy,
     AirPlayTransmitterProxyRef,
@@ -15,8 +16,8 @@ use catplay_carplay::modes::{
     EntityEnum, Resource, ResourceConstraint, ResourceController, ResourceID,
     ResourceTransferPriority,
 };
-use catplay_carplay::msg::{Command, SiriAction};
-use catplay_carplay::rtsp_frame::HttpStatus;
+use catplay_carplay::msg::{AudioFormat, AudioType, Command, InfoMessageResponse, SiriAction, StreamType};
+use catplay_carplay::rtsp_frame::{HttpStatus, RtspResult};
 use catplay_carplay::screen::tx::{ScreenTransmitError, ScreenTransmitSink};
 use catplay_carplay::video::{
     AvccConfig, AvccConfigExtended, EncodedVideoFrame, NalChunk, Pts, VideoView,
@@ -230,6 +231,82 @@ fn panel_view(
     })
 }
 
+// TEST 07: synthetic silence for diagnostic audio negotiation. No microphone or
+// Android audio capture: test whether the accessory requires RTP alongside video.
+struct BmwTestSilence {
+    sink: Option<std::sync::Arc<std::sync::Mutex<AudioSinkBox<i16>>>>,
+    worker: Option<tokio::task::JoinHandle<()>>,
+    samples_per_tick: usize,
+}
+
+impl BmwTestSilence {
+    fn new(samples_per_tick: usize) -> Self {
+        Self { sink: None, worker: None, samples_per_tick }
+    }
+}
+
+impl AudioRecorder for BmwTestSilence {
+    type Sample = i16;
+
+    fn init(&mut self, sink: AudioSinkBox<i16>) -> RtspResult<()> {
+        self.sink = Some(std::sync::Arc::new(std::sync::Mutex::new(sink)));
+        Ok(())
+    }
+
+    fn start(&mut self) {
+        self.stop(false);
+        let Some(sink) = self.sink.clone() else { return };
+        let silence = vec![0i16; self.samples_per_tick];
+        self.worker = Some(tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tick.tick().await;
+                let Ok(mut sink) = sink.lock() else { break };
+                if sink.writable() >= silence.len() {
+                    sink.write(&silence);
+                }
+            }
+        }));
+    }
+
+    fn stop(&mut self, _drain: bool) {
+        if let Some(worker) = self.worker.take() { worker.abort(); }
+    }
+}
+
+impl Drop for BmwTestSilence {
+    fn drop(&mut self) { self.stop(false); }
+}
+
+// Prefer standard 16-bit PCM formats explicitly advertised for the given
+// stream. Do not invent a format or take over telephony / speech streams.
+fn bmw_test_audio_choice(info: &InfoMessageResponse, stream: StreamType)
+    -> Option<(AudioFormat, AudioType, usize)>
+{
+    for wanted in [AudioType::Default, AudioType::Media, AudioType::Compatibility] {
+        for entry in &info.audio_formats {
+            if entry.stream_type != stream || entry.audio_type.as_ref().is_some_and(|t| t != &wanted) {
+                continue;
+            }
+            let Some(supported) = entry.audio_output_formats.as_ref() else { continue };
+            for (format, samples) in [
+                (AudioFormat::PCM_48000_STEREO, 960usize),
+                (AudioFormat::PCM_44100_STEREO, 882),
+                (AudioFormat::PCM_48000_MONO, 480),
+                (AudioFormat::PCM_44100_MONO, 441),
+                (AudioFormat::PCM_24000_MONO, 240),
+                (AudioFormat::PCM_16000_MONO, 160),
+            ] {
+                if supported.contains(format.clone()) {
+                    return Some((format, wanted.clone(), samples));
+                }
+            }
+        }
+    }
+    None
+}
+
 pub async fn run_video_stream(
     conn: AirPlayConnection,
     codec: VideoCodec,
@@ -248,6 +325,16 @@ pub async fn run_video_stream(
         hevc_expected: _,
     } = conn;
 
+    let legacy_bmw = tx.info_cached().manufacturer.eq_ignore_ascii_case("BMW")
+        || tx.info_cached().model.to_ascii_lowercase().contains("nbtevo");
+    tracing::info!(
+        legacy_bmw,
+        audio_formats = ?tx.info_cached().audio_formats,
+        audio_latencies = ?tx.info_cached().audio_latencies,
+        keepalive_stats = tx.info_cached().keep_alive_send_stats_as_body,
+        "BMW TEST 07: negotiated capabilities"
+    );
+
     // Claim the main screen BEFORE setting up the screen stream: without that ordering the head
     // unit does not consider us the screen owner, and tears the session down once video arrives.
     let mut modes = ResourceController::from_change_modes(&tx.info_cached().modes);
@@ -259,8 +346,21 @@ pub async fn run_video_stream(
             ResourceConstraint::Anytime,
         ));
     }
-    tx.assert_modes(modes.serialize_to_state()).await?;
-    tracing::info!("Asserted screen modes (controller owns screen)");
+    // Request MainAudio only when it is offered and the negotiated constraints
+    // allow a user-initiated transfer; do not override phone or navigation modes.
+    if legacy_bmw
+        && bmw_test_audio_choice(tx.info_cached(), StreamType::MainAudio).is_some()
+        && modes.main_audio.entity() != EntityEnum::Controller
+        && modes.main_audio.can_take(ResourceTransferPriority::UserInitiated)
+    {
+        modes.main_audio.take_by_controller(&Resource::take(
+            ResourceID::MainAudio,
+            ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::Anytime,
+            ResourceConstraint::Anytime,
+        ));
+    }
+    let initial_modes = modes.serialize_to_state();
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
     let tunnel_used = tunnel.when_used();
@@ -281,18 +381,46 @@ pub async fn run_video_stream(
         handover,
     )));
 
+    // Handle events before sending the initial mode assertion, in case the
+    // accessory opens iAP2 or requests a mode change during this exchange.
+    tx.assert_modes(initial_modes).await?;
+    tracing::info!(?initial_modes, "BMW TEST 07: initial modes accepted");
     let latency = Duration::from_millis(100);
 
     // SETUP has to follow the modes assertion straight away - a head unit walks away if we stop
     // making progress.
     let mut screen_guard = tx.setup_screen(latency).await?;
 
+    // Keep accepted audio guards alive until the video session ends.
+    // An optional audio rejection must not make the video-only path fatal.
+    let mut _audio_guards = Vec::new();
+    if legacy_bmw {
+        for stream in [StreamType::MainAudio, StreamType::AltAudio] {
+            let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream.clone()) else {
+                tracing::info!(?stream, "BMW TEST 07: audio skipped: no advertised compatible PCM");
+                continue;
+            };
+            if stream == StreamType::MainAudio && initial_modes.main_audio != catplay_carplay::modes::ResourceState::ControllerHas {
+                tracing::info!(?stream, "BMW TEST 07: audio skipped: main audio not owned");
+                continue;
+            }
+            tracing::info!(?stream, ?format, ?kind, "BMW TEST 07: audio SETUP");
+            match tx.setup_audio(latency, stream.clone(), format, kind, None, Box::new(BmwTestSilence::new(samples))).await {
+                Ok(guard) => {
+                    tracing::info!(?stream, "BMW TEST 07: audio SETUP accepted");
+                    _audio_guards.push(guard);
+                }
+                Err(err) => tracing::warn!(?stream, ?err, "BMW TEST 07: audio SETUP failed"),
+            }
+        }
+    }
+
     // Hold only RECORD, which is the promise that video is coming.
     let first_frame = wait_for_first_keyframe(&mut video_rx, &keyframe_tx).await?;
 
     let record_started = std::time::Instant::now();
     tx.record().await?;
-    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 01)");
+    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 07)");
     let stream_started = std::time::Instant::now();
 
     let mut sent_keyframe = false;
@@ -354,9 +482,15 @@ pub async fn run_video_stream(
         // no more than AHEAD_LIMIT past the ideal - else re-anchor to `now + latency`.
         let now = std::time::Instant::now();
         let ideal = now + latency;
-        let pts_instant = match next_pts {
-            Some(t) if t > now && t <= ideal + AHEAD_LIMIT => t,
-            _ => ideal,
+        // Use the actual monotonic capture cadence rather than scheduling
+        // against the display's maximum frame rate in the BMW compatibility path.
+        let pts_instant = if legacy_bmw {
+            ideal
+        } else {
+            match next_pts {
+                Some(t) if t > now && t <= ideal + AHEAD_LIMIT => t,
+                _ => ideal,
+            }
         };
         next_pts = Some(pts_instant + frame_dur);
 
@@ -384,7 +518,7 @@ pub async fn run_video_stream(
             // A closed screen socket means the accessory tore the session down - bail so the
             // caller can restart the whole flow from a fresh Bluetooth connection.
             if matches!(err, ScreenTransmitError::Closed) {
-                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 01: screen closed after RECORD");
+                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 07: screen closed after RECORD");
                 return Err(eyre!("Screen socket closed by accessory"));
             }
             if matches!(err, ScreenTransmitError::NeedsKeyframe) {
