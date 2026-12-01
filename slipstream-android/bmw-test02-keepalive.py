@@ -60,4 +60,8 @@ patch("carplay_tx/transmitter.rs", [
     ('let mut keep_alive_ip = peer_ip;',
      'info!("BMW TEST 03 negotiated UDP ports: timing={} keepalive={:?}", resp.timing_port, resp.keep_alive_port);\n        let mut keep_alive_ip = peer_ip;'),
 ])
-print(f"BMW TEST 03 diagnostics applied to {REV}")
+patch("screen/tx/screen_tx_session.rs", [
+    ('sink.write(ScreenFrame::keep_alive_with_stats(&stats))?;',
+     'sink.write(ScreenFrame::keep_alive())?;\n            log::info!("BMW TEST 04 legacy screen keepalive queued: {} frames", stats.sent_frames_avg);'),
+])
+print(f"BMW TEST 04 legacy screen keepalive and diagnostics applied to {REV}")
