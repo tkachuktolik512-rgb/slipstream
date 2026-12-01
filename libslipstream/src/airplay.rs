@@ -290,8 +290,10 @@ pub async fn run_video_stream(
     // Hold only RECORD, which is the promise that video is coming.
     let first_frame = wait_for_first_keyframe(&mut video_rx, &keyframe_tx).await?;
 
+    let record_started = std::time::Instant::now();
     tx.record().await?;
-    tracing::info!("RECORD sent, streaming video");
+    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 01)");
+    let stream_started = std::time::Instant::now();
 
     let mut sent_keyframe = false;
     // Set while a keyframe request is outstanding, so a sustained stall asks once rather than
@@ -301,7 +303,7 @@ pub async fn run_video_stream(
     let mut frames_sent: u64 = 0;
     let mut last_heartbeat = std::time::Instant::now();
     let mut frames_at_last_heartbeat: u64 = 0;
-    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+    const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
     // The accessory honours our PTS (`respect_timestamps`), so an evenly-spaced timeline rather
     // than jittery arrival time is what makes playback smooth; `latency` soaks up the jitter.
@@ -382,6 +384,7 @@ pub async fn run_video_stream(
             // A closed screen socket means the accessory tore the session down - bail so the
             // caller can restart the whole flow from a fresh Bluetooth connection.
             if matches!(err, ScreenTransmitError::Closed) {
+                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 01: screen closed after RECORD");
                 return Err(eyre!("Screen socket closed by accessory"));
             }
             if matches!(err, ScreenTransmitError::NeedsKeyframe) {
@@ -507,7 +510,7 @@ async fn handle_accessory_commands(
         );
     }
     while let Some(mut cmd) = tx.pop_command().await {
-        tracing::debug!("Accessory command: {:?}", cmd.command().get_type());
+        tracing::info!("BMW TEST 01: accessory command: {:?}", cmd.command().get_type());
         match cmd.command() {
             Command::ChangeModes(change) => {
                 let resp = modes.process_request_to_response(change);
