@@ -92,7 +92,7 @@ async fn pump(
                         data: out[..n].to_vec().into(),
                     });
                     match tx.send_command_noresp(&cmd, SEND_TIMEOUT) {
-                        Ok(_) => tracing::trace!(bytes = n, "iAP2 tunnel -> accessory"),
+                        Ok(_) => tracing::info!(bytes = n, "BMW TEST 05 iAP2 tunnel -> accessory (queued)"),
                         Err(e) => {
                             tracing::warn!(?e, "iAP2 tunnel send failed; closing");
                             break;
@@ -104,7 +104,7 @@ async fn pump(
             frame = inbound.recv() => match frame {
                 None => break,
                 Some(data) => {
-                    tracing::trace!(bytes = data.len(), "iAP2 tunnel <- accessory");
+                    tracing::info!(bytes = data.len(), "BMW TEST 05 iAP2 tunnel <- accessory");
                     if pipe.write_all(&data).await.is_err() {
                         break;
                     }
