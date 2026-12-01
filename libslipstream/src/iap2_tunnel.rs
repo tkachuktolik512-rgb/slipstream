@@ -128,6 +128,8 @@ pub async fn start_session(
     tracing::info!("Accessory used the iAP tunnel; bringing iAP2 up over it");
     let iap2 = Iap2::start(stream).await?;
     tracing::info!("iAP2 tunnel link established");
+    iap2.set_keepalive_enabled(true).await;
+    tracing::info!("BMW TEST 06: iAP2 tunnel keepalive enabled");
     Ok(iap2)
 }
 
