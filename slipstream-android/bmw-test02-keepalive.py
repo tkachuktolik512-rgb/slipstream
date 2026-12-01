@@ -64,4 +64,10 @@ patch("screen/tx/screen_tx_session.rs", [
     ('sink.write(ScreenFrame::keep_alive_with_stats(&stats))?;',
      'sink.write(ScreenFrame::keep_alive())?;\n            log::info!("BMW TEST 04 legacy screen keepalive queued: {} frames", stats.sent_frames_avg);'),
 ])
-print(f"BMW TEST 04 legacy screen keepalive and diagnostics applied to {REV}")
+patch("screen/tx/screen_tx_session.rs", [
+    ('warn!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());',
+     'debug!("Flushing video frame pts={:?} keyframe={}", frame.pts, frame.is_known_keyframe());'),
+    ('debug!("Writing AVCC config now");',
+     'log::info!("BMW TEST 05 writing AVCC config");'),
+])
+print(f"BMW TEST 05 legacy screen keepalive and diagnostics applied to {REV}")
