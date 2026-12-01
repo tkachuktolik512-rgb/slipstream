@@ -51,7 +51,7 @@ android {
         minSdk = 33
         targetSdk = 36
         versionCode = 7
-        versionName = "0.6.1"
+        versionName = "0.6.1-bmw-test01"
         ndk.abiFilters += "arm64-v8a"
     }
     buildFeatures {
