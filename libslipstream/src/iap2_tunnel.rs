@@ -92,7 +92,20 @@ async fn pump(
                         data: out[..n].to_vec().into(),
                     });
                     match tx.send_command_noresp(&cmd, SEND_TIMEOUT) {
-                        Ok(_) => tracing::info!(bytes = n, "BMW TEST 05 iAP2 tunnel -> accessory (queued)"),
+                        Ok(response) => {
+                            tracing::info!(bytes = n, "BMW TEST 05 iAP2 tunnel -> accessory (queued)");
+                            // Do not block the byte pipe on RTSP; observe the response
+                            // in a separate task, with the client's existing timeout.
+                            let _response_task = tokio::spawn(async move {
+                                match response.await {
+                                    Ok(resp) if resp.status == catplay_carplay::rtsp_frame::HttpStatus::Ok => {
+                                        tracing::info!(bytes = n, cseq = ?resp.cseq, "BMW TEST 07: iAP2 RTSP response OK");
+                                    }
+                                    Ok(resp) => tracing::warn!(bytes = n, status = ?resp.status, "BMW TEST 07: iAP2 RTSP response rejected"),
+                                    Err(err) => tracing::warn!(bytes = n, ?err, "BMW TEST 07: iAP2 RTSP response failed"),
+                                }
+                            });
+                        }
                         Err(e) => {
                             tracing::warn!(?e, "iAP2 tunnel send failed; closing");
                             break;
