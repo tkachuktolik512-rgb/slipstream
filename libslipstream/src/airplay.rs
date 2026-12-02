@@ -279,8 +279,9 @@ impl Drop for BmwTestSilence {
     fn drop(&mut self) { self.stop(false); }
 }
 
-// Prefer standard 16-bit PCM formats explicitly advertised for the given
-// stream. Do not invent a format or take over telephony / speech streams.
+// TEST 08: negotiate AAC or PCM formats actually advertised for this stream.
+// The sample count is interleaved PCM per 10ms, not the AAC access-unit size.
+// Do not take over telephony or speech streams.
 fn bmw_test_audio_choice(info: &InfoMessageResponse, stream: StreamType)
     -> Option<(AudioFormat, AudioType, usize)>
 {
@@ -291,7 +292,11 @@ fn bmw_test_audio_choice(info: &InfoMessageResponse, stream: StreamType)
             }
             let Some(supported) = entry.audio_output_formats.as_ref() else { continue };
             for (format, samples) in [
-                (AudioFormat::PCM_48000_STEREO, 960usize),
+                (AudioFormat::AAC_ELD_16000_MONO, 160usize),
+                (AudioFormat::AAC_ELD_24000_MONO, 240),
+                (AudioFormat::AAC_ELD_44100_STEREO, 882),
+                (AudioFormat::AAC_LC_44100_STEREO, 882),
+                (AudioFormat::PCM_48000_STEREO, 960),
                 (AudioFormat::PCM_44100_STEREO, 882),
                 (AudioFormat::PCM_48000_MONO, 480),
                 (AudioFormat::PCM_44100_MONO, 441),
@@ -349,7 +354,8 @@ pub async fn run_video_stream(
     // Request MainAudio only when it is offered and the negotiated constraints
     // allow a user-initiated transfer; do not override phone or navigation modes.
     if legacy_bmw
-        && bmw_test_audio_choice(tx.info_cached(), StreamType::MainAudio).is_some()
+        && (bmw_test_audio_choice(tx.info_cached(), StreamType::MainAudio).is_some()
+            || bmw_test_audio_choice(tx.info_cached(), StreamType::MainHighAudio).is_some())
         && modes.main_audio.entity() != EntityEnum::Controller
         && modes.main_audio.can_take(ResourceTransferPriority::UserInitiated)
     {
@@ -360,6 +366,11 @@ pub async fn run_video_stream(
             ResourceConstraint::Anytime,
         ));
     }
+    tracing::info!(
+        main_audio = ?modes.main_audio,
+        can_take = modes.main_audio.can_take(ResourceTransferPriority::UserInitiated),
+        "BMW TEST 08: main audio ownership"
+    );
     let initial_modes = modes.serialize_to_state();
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
@@ -395,22 +406,31 @@ pub async fn run_video_stream(
     // An optional audio rejection must not make the video-only path fatal.
     let mut _audio_guards = Vec::new();
     if legacy_bmw {
-        for stream in [StreamType::MainAudio, StreamType::AltAudio] {
-            let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream.clone()) else {
-                tracing::info!(?stream, "BMW TEST 07: audio skipped: no advertised compatible PCM");
-                continue;
-            };
-            if stream == StreamType::MainAudio && initial_modes.main_audio != catplay_carplay::modes::ResourceState::ControllerHas {
-                tracing::info!(?stream, "BMW TEST 07: audio skipped: main audio not owned");
+        // AltAudio is independent of main audio ownership. MainAudio and
+        // MainHighAudio share CatPlay's main slot, so never open both.
+        let mut main_audio_open = false;
+        for stream in [StreamType::AltAudio, StreamType::MainAudio, StreamType::MainHighAudio] {
+            let is_main = stream != StreamType::AltAudio;
+            if is_main && main_audio_open {
+                tracing::info!(?stream, "BMW TEST 08: main audio slot already open");
                 continue;
             }
-            tracing::info!(?stream, ?format, ?kind, "BMW TEST 07: audio SETUP");
+            let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream.clone()) else {
+                tracing::info!(?stream, "BMW TEST 08: audio skipped: no advertised compatible AAC or PCM");
+                continue;
+            };
+            if is_main && initial_modes.main_audio != catplay_carplay::modes::ResourceState::ControllerHas {
+                tracing::info!(?stream, "BMW TEST 08: audio skipped: main audio not owned");
+                continue;
+            }
+            tracing::info!(?stream, ?format, ?kind, "BMW TEST 08: audio SETUP");
             match tx.setup_audio(latency, stream.clone(), format, kind, None, Box::new(BmwTestSilence::new(samples))).await {
                 Ok(guard) => {
-                    tracing::info!(?stream, "BMW TEST 07: audio SETUP accepted");
+                    tracing::info!(?stream, "BMW TEST 08: audio SETUP accepted");
+                    if is_main { main_audio_open = true; }
                     _audio_guards.push(guard);
                 }
-                Err(err) => tracing::warn!(?stream, ?err, "BMW TEST 07: audio SETUP failed"),
+                Err(err) => tracing::warn!(?stream, ?err, "BMW TEST 08: audio SETUP failed"),
             }
         }
     }
@@ -420,7 +440,7 @@ pub async fn run_video_stream(
 
     let record_started = std::time::Instant::now();
     tx.record().await?;
-    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 07)");
+    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 08)");
     let stream_started = std::time::Instant::now();
 
     let mut sent_keyframe = false;
@@ -518,7 +538,7 @@ pub async fn run_video_stream(
             // A closed screen socket means the accessory tore the session down - bail so the
             // caller can restart the whole flow from a fresh Bluetooth connection.
             if matches!(err, ScreenTransmitError::Closed) {
-                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 07: screen closed after RECORD");
+                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 08: screen closed after RECORD");
                 return Err(eyre!("Screen socket closed by accessory"));
             }
             if matches!(err, ScreenTransmitError::NeedsKeyframe) {
@@ -820,6 +840,38 @@ fn abort_on_drop(handle: tokio::task::JoinHandle<()>) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Run before building the APK: verify the exact four formats announced
+    // by the BMW, including RAW AAC-ELD with a 480-sample frame.
+    #[test]
+    fn bmw_test_aac_codec() {
+        use catplay_carplay::audio::{AudioStreamBasicDescription as Asbd,
+            codec::{AudioEncoder, AudioEncoderFactory, AudioDecoder, AudioDecoderFactory,
+                runtime::{AudioEncoderDispatch, AudioDecoderDispatch}}};
+        for (rate, channels, eld) in [
+            (16000u32, 1u32, true), (24000, 1, true),
+            (44100, 2, true), (44100, 2, false)
+        ] {
+            let output = if eld { Asbd::fill_aac_eld(rate, channels) }
+                else { Asbd::fill_aac_lc(rate, channels) };
+            let input = Asbd::fill_pcm(rate, 16, 16, channels as u8, false);
+            let mut enc = AudioEncoderDispatch::new(input, output)
+                .unwrap_or_else(|e| panic!("AAC encoder {rate}Hz {channels}ch ELD={eld}: {e:?}"));
+            let mut dec = AudioDecoderDispatch::new(output).expect("AAC decoder");
+            let pcm = vec![0i16; (output.frames_per_packet * channels) as usize];
+            let mut coded = vec![0u8; 8192];
+            let mut decoded = vec![0i16; pcm.len() * 2];
+            for _ in 0..8 {
+                let (written, consumed) = enc.encode(&pcm, &mut coded).expect("AAC encode");
+                assert_eq!(consumed, pcm.len(), "PCM consumption");
+                assert!(written > 0 && written <= coded.len(), "AAC access unit");
+                let (samples, _) = dec.decode(&coded[..written], &mut decoded).expect("AAC decode");
+                assert!(samples > 0 && samples <= decoded.len(), "decoded sample count");
+            }
+            eprintln!("BMW TEST 08 AAC smoke test passed {rate} Hz {channels} ch ELD={eld}");
+        }
+    }
+
 
     /// Two accessories captured from a real iPhone: neither declares a codec, and only the
     /// implementation version separates the one that gets HEVC from the one that gets H264.
