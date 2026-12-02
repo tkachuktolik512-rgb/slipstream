@@ -99,3 +99,135 @@ patch("rtp/record/rtp_session_tx.rs", [
      "                    Ok(n) => {\n                        if n < packets_prepared {\n                            warn!(\"Lost some outgoing RTP packets from batch: sent {n}/{packets_prepared}\");\n                        }\n                        let previous = *sent_packets;\n                        *sent_packets += n as u64;\n                        if n > 0 && (previous == 0 || previous / 128 != *sent_packets / 128) {\n                            log::info!(\"BMW TEST 07 RTP audio packets sent: {}\", *sent_packets);\n                        }\n                    }\n                    Err(err) => warn!(\"Lost outgoing RTP packets due to UDP error: {err}\"),"),
 ])
 print(f"BMW TEST 07 negotiated keepalive and RTP diagnostics applied to {REV}")
+
+
+# FDK 0.8.0 is already a locked dependency. Expose granule length so ELD
+# matches the 480-sample AirPlay configuration, rather than FDK's default 512.
+fdk_paths = list((Path(os.environ["CARGO_HOME"]) / "registry" / "src").glob("*/fdk-aac-0.8.0/src/enc.rs"))
+if len(fdk_paths) != 1:
+    raise SystemExit(f"Expected one fdk-aac 0.8.0 source, got {fdk_paths!r}")
+fdk = fdk_paths[0]
+src = fdk.read_text()
+for old, new in [
+    ('pub fn new(params: EncoderParams) -> Result<Self, EncoderError> {',
+     'pub fn new(params: EncoderParams) -> Result<Self, EncoderError> {\n        Self::new_with_granule_length(params, None)\n    }\n\n    pub fn new_with_granule_length(params: EncoderParams, granule: Option<u32>) -> Result<Self, EncoderError> {'),
+    ('            // call encode once with all null params according to docs',
+     '            if let Some(length) = granule {\n                check(sys::aacEncoder_SetParam(handle.ptr, sys::AACENC_PARAM_AACENC_GRANULE_LENGTH, length))?;\n            }\n\n            // call encode once with all null params according to docs'),
+    ('let mut input_buf_size: c_int = input_len as c_int;',
+     'let mut input_buf_size: c_int = input_len.saturating_mul(mem::size_of::<i16>() as i32);'),
+]:
+    if src.count(old) != 1:
+        raise SystemExit(f"Unexpected FDK wrapper: {old!r}")
+    src = src.replace(old, new)
+fdk.write_text(src)
+print("Patched FDK granule length and byte count")
+
+audio = base.parent.parent / "catplay_audio" / "src" / "codec"
+# base = .../carplay/catplay_carplay/src
+assert (audio / "aac" / "aac_encoder.rs").is_file(), audio
+encoder = audio / "aac" / "aac_encoder.rs"
+if encoder.read_text().strip():
+    raise SystemExit("Expected empty CatPlay AAC encoder")
+encoder.write_text(r'''
+use crate::{AudioCodec, AudioStreamBasicDescription,
+    codec::{AudioEncoder, AudioEncoderFactory}};
+use fdk_aac::enc::{AudioObjectType, BitRate, ChannelMode, Encoder, EncoderParams, Transport};
+
+#[derive(thiserror::Error, Debug, Clone)]
+#[error("AAC encoder: {0}")]
+pub struct AacEncodeError(pub String);
+
+pub struct AacEncoder {
+    inner: Encoder,
+    input: AudioStreamBasicDescription,
+    output: AudioStreamBasicDescription,
+}
+impl AudioEncoderFactory for AacEncoder {
+    type Error = AacEncodeError;
+    fn new(input: AudioStreamBasicDescription, output: AudioStreamBasicDescription)
+        -> Result<Self, Self::Error>
+    {
+        let eld = match output.format {
+            AudioCodec::Mpeg4AacEld => true,
+            AudioCodec::Mpeg4Aac => false,
+            _ => return Err(AacEncodeError("not AAC".into())),
+        };
+        let channels = output.channels_per_frame;
+        if input.format != AudioCodec::LinearPcm || input.bits_per_channel != 16
+            || input.sample_rate != output.sample_rate
+            || input.channels_per_frame != channels || !matches!(channels, 1 | 2)
+        {
+            return Err(AacEncodeError("invalid PCM input geometry".into()));
+        }
+        let params = EncoderParams {
+            bit_rate: BitRate::Cbr(if channels == 1 { 32000 } else if eld { 96000 } else { 128000 }),
+            sample_rate: output.sample_rate,
+            transport: Transport::Raw,
+            channels: if channels == 1 { ChannelMode::Mono } else { ChannelMode::Stereo },
+            audio_object_type: if eld { AudioObjectType::Mpeg4EnhancedLowDelay }
+                else { AudioObjectType::Mpeg4LowComplexity },
+        };
+        let inner = Encoder::new_with_granule_length(params, if eld { Some(480) } else { None })
+            .map_err(|e| AacEncodeError(e.to_string()))?;
+        let info = inner.info().map_err(|e| AacEncodeError(e.to_string()))?;
+        if info.frameLength != output.frames_per_packet {
+            return Err(AacEncodeError(format!("frame length {} != {}", info.frameLength, output.frames_per_packet)));
+        }
+        // Prime only with digital silence; the test's first live packet must
+        // contain a complete access unit rather than an encoder-delay hole.
+        let zeros = vec![0i16; (output.frames_per_packet * channels) as usize];
+        let mut scratch = vec![0u8; (info.maxOutBufBytes as usize).max(4096)];
+        let mut ready = false;
+        for _ in 0..8 {
+            let frame = inner.encode(&zeros, &mut scratch)
+                .map_err(|e| AacEncodeError(e.to_string()))?;
+            if frame.input_consumed != zeros.len() {
+                return Err(AacEncodeError("partial PCM consumption during priming".into()));
+            }
+            if frame.output_size > 0 { ready = true; break; }
+        }
+        if !ready { return Err(AacEncodeError("no AAC access unit after priming".into())); }
+        log::info!("BMW TEST 08 AAC encoder ready: {} Hz {} ch {} samples", output.sample_rate, channels, info.frameLength);
+        Ok(Self { inner, input, output })
+    }
+}
+impl AudioEncoder for AacEncoder {
+    type Error = AacEncodeError;
+    type Sample = i16;
+    fn input_type(&self) -> AudioStreamBasicDescription { self.input }
+    fn output_type(&self) -> AudioStreamBasicDescription { self.output }
+    fn encode(&mut self, samples: &[i16], output: &mut [u8]) -> Result<(usize, usize), Self::Error> {
+        let expected = (self.output.frames_per_packet * self.output.channels_per_frame) as usize;
+        if samples.len() != expected { return Err(AacEncodeError("wrong PCM frame size".into())); }
+        let info = self.inner.encode(samples, output).map_err(|e| AacEncodeError(e.to_string()))?;
+        if info.input_consumed != expected || info.output_size == 0 {
+            return Err(AacEncodeError("incomplete AAC access unit".into()));
+        }
+        Ok((info.output_size, info.input_consumed))
+    }
+}
+''')
+def audio_patch(rel, pairs):
+    path = audio / rel
+    src = path.read_text()
+    for old, new in pairs:
+        if src.count(old) != 1:
+            raise SystemExit(f"Unexpected audio source {rel}: {old!r}")
+        src = src.replace(old, new)
+    path.write_text(src)
+audio_patch("aac/mod.rs", [
+    ("pub use aac_decoder::*;", "pub use aac_decoder::*;\npub use aac_encoder::*;"),
+])
+audio_patch("runtime/audio_decoder_dispatch.rs", [
+    ("aac::{AacDecoder, AacError},", "aac::{AacDecoder, AacError, AacEncodeError},"),
+    ("    Aac(#[from] AacError),", "    Aac(#[from] AacError),\n    #[error(\"{0}\")]\n    AacEncode(#[from] AacEncodeError),"),
+])
+audio_patch("runtime/audio_encoder_dispatch.rs", [
+    ("codec::{AudioEncoder, AudioEncoderFactory,", "codec::{aac::AacEncoder, AudioEncoder, AudioEncoderFactory,"),
+    ("    // Aac(AacDecoder),", "    Aac(AacEncoder),"),
+    ("            Dispatch::Opus(dec) => dec.output_type(),", "            Dispatch::Aac(enc) => enc.output_type(),\n            Dispatch::Opus(dec) => dec.output_type(),"),
+    ("            Dispatch::Opus(dec) => dec.input_type(),", "            Dispatch::Aac(enc) => enc.input_type(),\n            Dispatch::Opus(dec) => dec.input_type(),"),
+    ("            Dispatch::Opus(dec) => Ok(dec.encode(samples, output)?),", "            Dispatch::Aac(enc) => Ok(enc.encode(samples, output)?),\n            Dispatch::Opus(dec) => Ok(dec.encode(samples, output)?),"),
+    ("            // AudioCodec::Mpeg4Aac | AudioCodec::Mpeg4AacEld => Dispatch::Aac?),", "            AudioCodec::Mpeg4Aac | AudioCodec::Mpeg4AacEld => Dispatch::Aac(AacEncoder::new(input, output)?),"),
+])
+print("BMW TEST 08 AAC-LC and AAC-ELD encoder wired into CatPlay")
