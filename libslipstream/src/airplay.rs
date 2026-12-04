@@ -500,7 +500,7 @@ pub async fn run_video_stream(
     tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 10)");
     let stream_started = std::time::Instant::now();
     // Only after a manual, permitted modesChanged acknowledged by the receiver
-    // will the worker replace AltAudio. Keep video independent of audio negotiation.
+    // will the worker close AltAudio. TEST18 observes without opening a replacement.
     let media_trial = media_output.clone();
     let media_tx = tx.clone();
     let media_alt_stop = audio_stopped.clone();
@@ -529,8 +529,13 @@ pub async fn run_video_stream(
                 return;
             }
         }
-        if let Err(err) = crate::bmw_media_output::run(media_tx, output.clone()).await {
-            tracing::warn!(?err, "BMW TEST 17B: media trial failed; stop session, no retry");
+        // TEST18: isolate teardown from opening 102. Do not send media on this vehicle trial.
+        if let Err(err) = crate::bmw_media_output::observe_after_teardown(
+            media_tx, output.clone(), Duration::from_secs(10),
+        ).await {
+            tracing::warn!(?err, "BMW TEST 18: observation failed; stop session, no retry");
+        } else {
+            tracing::info!("BMW TEST 18: planned session stop after observation, no retry");
         }
     }));
     let media_cancel = media_output.as_ref().map(|o| o.stop.clone()).unwrap_or_default();
