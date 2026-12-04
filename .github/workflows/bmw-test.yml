@@ -1,7 +1,7 @@
-name: BMW TEST 12C - Stereo AAC UDP and independent decode
+name: BMW TEST 13 - iAP2 Now Playing and audio resource policy
 on:
   push:
-    branches: [bmw-test-12c]
+    branches: [bmw-test-13]
   workflow_dispatch:
 permissions:
   contents: read
@@ -26,4 +26,4 @@ jobs:
           ffmpeg -v error -y -i target/bmw12c.aac -c:a pcm_s16le target/bmw12c.wav
           python3 slipstream-android/check-bmw-media.py target/bmw12c.wav
       - name: Offline scope
-        run: echo "TEST 12C uses local TCP/UDP and synthetic audio only. No Android APK or vehicle test."
+        run: echo "TEST 13 uses synthetic subscription and playback inputs and local TCP/UDP only. No Android APK or vehicle test."
