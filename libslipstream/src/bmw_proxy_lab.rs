@@ -272,10 +272,14 @@ impl AudioRecorder for GatedRecorder {
 }
 impl Drop for GatedRecorder {fn drop(&mut self){self.stop(false);}}
 
-async fn wait_until(mut f:impl FnMut()->bool) {
-    tokio::time::timeout(Duration::from_secs(4),async {
+async fn wait_for(label:&str, budget:Duration, mut f:impl FnMut()->bool) {
+    tokio::time::timeout(budget,async {
         while !f() {tokio::time::sleep(Duration::from_millis(10)).await;}
-    }).await.expect("loopback event timeout");
+    }).await.unwrap_or_else(|_|panic!("loopback timeout: {label} ({budget:?})"));
+}
+
+async fn wait_until(f:impl FnMut()->bool) {
+    wait_for("event",Duration::from_secs(4),f).await;
 }
 
 async fn exercise(reject:bool,reject_record:bool) {
@@ -418,7 +422,7 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
                 video_latency:Duration::ZERO,width:32,height:32,respect_timestamps:true,view:None}),
             header_buf:BytesMut::new(),chacha_tag_buf:BytesMut::new(),
         }).await.is_ok());
-        wait_until(||s.screen_bytes.load(Ordering::Acquire)>256).await;
+        wait_for("TEST17B screen transport",Duration::from_secs(4),||s.screen_bytes.load(Ordering::Acquire)>256).await;
         let current=ResourceController::new(ResourceManager::controller_owned(),
             ResourceManager::accessory_owned(ResourceConstraint::UserInitiated,ResourceConstraint::Anytime));
         let next=crate::bmw_resource_lab::candidate(&current,true,true,true,true).unwrap();
@@ -439,11 +443,24 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
                 i+=1;
             }
         });
-        wait_until(||output.fresh()).await;
+        wait_for("TEST17B fresh synthetic PCM and video",Duration::from_secs(4),||output.fresh()).await;
         assert!(output.request());assert!(output.take_request());
         output.granted.cancel();
-        let worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
-        wait_until(||s.audio_packets.load(Ordering::Acquire)>=86).await;
+        let mut worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
+        // The fixture deliberately delays SETUP by 2.7 s; 86 AAC frames
+        // require another ~2 s at 44.1 kHz. Do not charge negotiation
+        // against the RTP capture deadline. Keep production timeouts intact.
+        tokio::select! {
+            result=&mut worker=>panic!("TEST17B worker exited before RECORD2 gate: {result:?}"),
+            _=wait_for("TEST17B SETUP + RECORD2 gate",Duration::from_secs(10),
+                ||output.started.load(Ordering::Acquire))=>{},
+        }
+        println!("TEST17B RECORD2 gate open; capturing 86 AAC access units");
+        tokio::select! {
+            result=&mut worker=>panic!("TEST17B worker exited before RTP capture: {result:?}"),
+            _=wait_for("TEST17B 86 AAC RTP packets after gate",Duration::from_secs(4),
+                ||s.audio_packets.load(Ordering::Acquire)>=86)=>{},
+        }
         output.stop.cancel();
         worker.await.unwrap().unwrap();feed.await.unwrap();
         assert_eq!(s.alt_setups.load(Ordering::Acquire),1);
