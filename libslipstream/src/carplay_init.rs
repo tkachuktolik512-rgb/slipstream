@@ -19,7 +19,7 @@ use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 /// Epoch seconds, minutes east of UTC, DST flag (0; nothing else observed).
-fn local_time() -> (u64, u16, u8) {
+pub(crate) fn local_time() -> (u64, u16, u8) {
     let now = chrono::Local::now();
     let secs = now.timestamp().max(0) as u64;
     let offset_minutes = ((now.offset().local_minus_utc() / 60) as i16) as u16;
@@ -139,6 +139,7 @@ pub struct CarplayInit<S: Stream> {
     accepted_messages: Vec<u16>,
     /// How long a shot we sent, so a rejection can name it.
     challenge_len: usize,
+    certificate_capture: Option<std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>>,
     ready_tx: Option<oneshot::Sender<()>>,
     /// Fired once handover is done: the point after which a link going away is the expected
     /// ending rather than a fault.
@@ -162,9 +163,17 @@ impl<S: Stream> CarplayInit<S> {
             ea_session_id: 0,
             accepted_messages: Vec::new(),
             challenge_len: 0,
+            certificate_capture: None,
             ready_tx: Some(ready_tx),
             handover,
         }
+    }
+
+    /// Capture the public accessory certificate from the existing Bluetooth session
+    /// so the Wi-Fi tunnel can check that it is the same peer. Never store private keys.
+    pub fn with_certificate_capture(mut self, capture: std::sync::Arc<std::sync::Mutex<Option<Vec<u8>>>>) -> Self {
+        self.certificate_capture = Some(capture);
+        self
     }
 
     fn accepts(&self, message_id: u16) -> bool {
@@ -345,6 +354,13 @@ impl<S: Stream> CarplayInit<S> {
                     .parameters
                     .get_param::<Vec<u8>>(ParameterId::AUTH_DATA)
                     .unwrap_or_default();
+                if !certificate.is_empty() && certificate.len() <= 16384 {
+                    if let Some(capture) = &self.certificate_capture {
+                        if let Ok(mut saved) = capture.lock() {
+                            if saved.is_none() { *saved = Some(certificate.clone()); }
+                        }
+                    }
+                }
                 let len = challenge_len_for_certificate(&certificate);
                 tracing::debug!(
                     "Received authentication certificate ({} bytes, auth IC {}); challenging \
