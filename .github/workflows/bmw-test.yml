@@ -1,24 +1,44 @@
-name: BMW TEST 09 - Offline audio validation only
+name: BMW TEST 09C - Guarded diagnostic APK
 on:
   push:
-    branches: [bmw-test-09]
+    branches: [bmw-test-09c]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  offline-audio:
+  build:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
+      - name: Check project
+        run: python3 slipstream-android/check-builds.py
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
       - name: Build upstream toolchain
         run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
-      - name: Validate AAC, audio gate, and RTP offline
+      - name: Full library tests and Android assembly
         run: |
           mkdir -p "$HOME/.gradle" "$HOME/.cargo"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/src" -w /src \
+            -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
-            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib bmw_test -- --nocapture'
-      - name: Offline validation policy
-        run: echo "Laboratory tests only. No APK assembled or uploaded. No vehicle connection attempted."
+            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib -- --nocapture; cd slipstream-android; gradle --no-daemon :slipstream:assembleRelease'
+      - name: Verify native safety markers
+        run: |
+          set -euo pipefail
+          unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
+          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder"; do
+            grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
+          done
+      - name: Verify APK signature
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src slipstream-android-build \
+            /opt/android-sdk/build-tools/36.0.0/apksigner verify --print-certs \
+            target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Slipstream-BMW-TEST09C
+          path: target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
+          if-no-files-found: error
