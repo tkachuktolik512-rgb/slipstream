@@ -213,6 +213,21 @@ class ScreenStream(
         Handler(thread.looper).post { reopen?.invoke() }
     }
 
+    // The local Android Auto receiver is started only on this screen session.
+    // Wait briefly for the negotiated audio SETUP, not for RECORD (which needs video).
+    fun awaitMediaAudio(): Boolean {
+        val deadline = SystemClock.elapsedRealtime() + 2000L
+        while (Native.mediaAudioState(session) == 1 && SystemClock.elapsedRealtime() < deadline) {
+            SystemClock.sleep(20)
+        }
+        return Native.mediaAudioState(session) == 2
+    }
+
+    fun pushMediaAudio(data: ByteArray, offset: Int, size: Int): Boolean =
+        Native.pushMediaAudio(session, data, offset, size)
+
+    fun flushMediaAudio() = Native.flushMediaAudio(session)
+
     /** [Relay.newInputSurface], while streaming. */
     fun newInputSurface(): Surface? = relay?.newInputSurface()
 
