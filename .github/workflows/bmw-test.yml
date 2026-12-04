@@ -1,7 +1,7 @@
-name: BMW TEST 13 - iAP2 Now Playing and audio resource policy
+name: BMW TEST 14 - Real transmitter delayed audio SETUP
 on:
   push:
-    branches: [bmw-test-13]
+    branches: [bmw-test-14]
   workflow_dispatch:
 permissions:
   contents: read
@@ -13,17 +13,17 @@ jobs:
       - uses: actions/checkout@v7
       - name: Build host toolchain
         run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
-      - name: Run existing and late-media host tests
+      - name: Compare original and experimental scheduler on localhost
         run: |
           mkdir -p "$HOME/.cargo"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e BMW_TEST12C_AAC_FILE=/src/target/bmw12c.aac \
             -v "$PWD:/src" -w /src \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
-            slipstream-android-build bash -ec 'cargo fetch --locked; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib -- --nocapture'
+            slipstream-android-build bash -ec 'cargo fetch --locked; python3 slipstream-android/bmw-test02-keepalive.py; BMW14_EXPECT_FEEDBACK=0 cargo test --locked -p libslipstream --lib bmw_test14 -- --nocapture; python3 slipstream-android/bmw-test14-feedback.py; BMW14_EXPECT_FEEDBACK=1 cargo test --locked -p libslipstream --lib -- --nocapture'
       - name: Independent stereo decode
         run: |
           command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
           ffmpeg -v error -y -i target/bmw12c.aac -c:a pcm_s16le target/bmw12c.wav
           python3 slipstream-android/check-bmw-media.py target/bmw12c.wav
       - name: Offline scope
-        run: echo "TEST 13 uses synthetic subscription and playback inputs and local TCP/UDP only. No Android APK or vehicle test."
+        run: echo "TEST 14 uses real CatPlay transmitter on localhost with simulated receiver replies; no Android APK or vehicle test."
