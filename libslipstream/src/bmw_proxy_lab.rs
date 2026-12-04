@@ -229,7 +229,7 @@ async fn wait_until(mut f:impl FnMut()->bool) {
 }
 
 async fn exercise(reject:bool) {
-    let peer=spawn_peer(reject);
+    let mut peer=spawn_peer(reject);
     let s=&peer.observed;
     let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
         homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
@@ -291,8 +291,12 @@ async fn exercise(reject:bool) {
         drop(audio);
     }
     drop(screen);
-    tx.shutdown().await;
     assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+    // Stop fixture and propagate any peer-thread assertion before releasing
+    // the proxy. Its Drop owns its background task lifetime.
+    s.stop.store(true,Ordering::Release);
+    peer.worker.take().unwrap().join().unwrap();
+    drop(tx);
 }
 
 #[tokio::test]
