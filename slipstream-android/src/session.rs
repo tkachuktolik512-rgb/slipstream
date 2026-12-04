@@ -63,6 +63,7 @@ struct FrameSink {
 pub struct SessionCtl {
     wifi: Mutex<Option<oneshot::Sender<Result<JoinedWifi, String>>>>,
     video: Mutex<Option<FrameSink>>,
+    pub media_audio: Arc<libslipstream::media_audio::MediaAudio>,
     pub cancel: CancellationToken,
 }
 
@@ -277,6 +278,7 @@ pub async fn run(
             conn
         }
     };
+    let conn = conn.with_media_audio(ctl.media_audio.clone());
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {
@@ -366,6 +368,7 @@ pub async fn run(
         }
     };
     ctl.video.lock().unwrap().take();
+    ctl.media_audio.disable();
     result
 }
 
