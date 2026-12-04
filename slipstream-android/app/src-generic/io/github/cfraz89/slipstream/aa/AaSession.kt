@@ -169,6 +169,7 @@ class AaSession(
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
                 // Always granted: the phone plays it, but must believe the head unit has focus.
                 val request = message.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
+                android.util.Log.i("slipstream", "BMW TEST 12D: AA audio focus request=${request.request}; media remains on phone route")
                 val state = when (request.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN
