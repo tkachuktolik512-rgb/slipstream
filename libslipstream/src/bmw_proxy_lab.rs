@@ -30,6 +30,8 @@ struct Observed {
     records:AtomicUsize,
     screen_bytes:AtomicUsize,
     audio_setups:AtomicUsize,
+    alt_setups:AtomicUsize,
+    alt_teardowns:AtomicUsize,
     pending_feedback:AtomicUsize,
     audio_bytes:AtomicUsize,
     audio_packets:AtomicUsize,
@@ -75,9 +77,9 @@ fn respond(s:&mut TcpStream,codec:&mut AirPlayTransportCodec,resp:RtspResponse) 
     s.write_all(&bytes).unwrap();
     s.set_nonblocking(true).unwrap();
 }
-fn spawn_peer(reject:bool, reject_record:bool)->Peer {
+fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
     let control=tcp(); let screen=tcp(); let events=tcp();
-    let data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
+    let data=udp(); let alt_data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
     let address=control.local_addr().unwrap();
     let observed=Arc::new(Observed::default());
     let stats=observed.clone();
@@ -157,6 +159,21 @@ fn spawn_peer(reject:bool, reject_record:bool)->Peer {
                                         ])).unwrap();
                                     }
                                     StreamDescription::Audio(a)=>{
+                                        if a.stream_type==StreamType::AltAudio {
+                                            assert!(with_alt);
+                                            assert_eq!(stats.records.load(Ordering::Acquire),0);
+                                            assert_eq!(stats.alt_setups.fetch_add(1,Ordering::AcqRel),0);
+                                            response.set_plist(SetupResponse::new(&[
+                                                StreamDescriptionResponseAudio::new(a.stream_type,a.stream_connection_id,
+                                                    alt_data.local_addr().unwrap().port(),audio_control.local_addr().unwrap().port(),false,false).into()
+                                            ])).unwrap();
+                                            respond(s,&mut codec,response);
+                                            continue;
+                                        }
+                                        if with_alt {
+                                            assert_eq!(stats.alt_setups.load(Ordering::Acquire),1);
+                                            assert_eq!(stats.alt_teardowns.load(Ordering::Acquire),1,"AltAudio must be torn down before 102 SETUP");
+                                        }
                                         assert_eq!(stats.records.load(Ordering::Acquire),1);
                                         assert!(stats.screen_bytes.load(Ordering::Acquire)>128,"no screen transport before audio");
                                         assert_eq!(a.stream_type,StreamType::MainHighAudio);
@@ -194,7 +211,11 @@ fn spawn_peer(reject:bool, reject_record:bool)->Peer {
                             ("POST","/command")=>{
                                 stats.mode_commands.fetch_add(1,Ordering::AcqRel);
                             }
-                            ("TEARDOWN",_)=>{},
+                            ("TEARDOWN",_)=>{
+                                if with_alt && stats.audio_setups.load(Ordering::Acquire)==0 {
+                                    assert_eq!(stats.alt_teardowns.fetch_add(1,Ordering::AcqRel),0);
+                                }
+                            },
                             _=>panic!("unexpected {} {}",req.method.as_ref(),req.url.as_ref()),
                         }
                         respond(s,&mut codec,response);
@@ -258,7 +279,7 @@ async fn wait_until(mut f:impl FnMut()->bool) {
 }
 
 async fn exercise(reject:bool,reject_record:bool) {
-    let mut peer=spawn_peer(reject,reject_record);
+    let mut peer=spawn_peer(reject,reject_record,false);
     let s=&peer.observed;
     let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
         homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
@@ -362,4 +383,82 @@ async fn bmw_test16_real_proxy_rejected_setup() {
 #[tokio::test]
 async fn bmw_test16_real_proxy_rejected_record2() {
     tokio::time::timeout(Duration::from_secs(20),exercise(false,true)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
+    tokio::time::timeout(Duration::from_secs(20),async {
+        use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
+        use crate::bmw_media_output::{Output,Recorder};
+        let mut peer=spawn_peer(false,false,true);
+        let s=&peer.observed;
+        let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
+            homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
+            controller_features:vec![],remote_homekit_id:None,
+            device_id:"02:00:00:00:00:02".into(),mac_address:"02:00:00:00:00:02".into(),
+            pair_verify_first:false,
+        }).await.unwrap();
+        let mut screen=tx.setup_screen(Duration::from_millis(100)).await.unwrap();
+        let alt_gate=CancellationToken::new();
+        let alt_stop=CancellationToken::new();
+        let alt=tx.setup_audio(Duration::from_millis(100),StreamType::AltAudio,
+            AudioFormat::AAC_ELD_44100_STEREO,AudioType::Default,None,
+            Box::new(Recorder::new(Arc::new(crate::media_audio::MediaAudio::default()),alt_gate.clone(),alt_stop.clone()))).await.unwrap();
+        tx.record().await.unwrap();
+        let h264=[
+            0,0,0,1,0x67,0x42,0xc0,0x0a,0xdc,0x96,0xc0,0x44,0,0,3,0,4,0,0,3,0,0x0a,0x3c,0x48,0x9e,
+            0,0,0,1,0x68,0xce,0x0f,0xc8,
+            0,0,0,1,0x65,0x88,0x84,0x3a,0x26,0x28,0,9,2,0xc9,0xd7,0x5e,
+        ];
+        let au=crate::access_unit::split_access_unit(&h264,crate::airplay::VideoCodec::H264);
+        assert!(screen.push_frame(EncodedVideoFrame{
+            pts:Pts(Instant::now()+Duration::from_millis(100)),width:32,height:32,
+            data:BytesMut::from(au.data.as_slice()),nal_offsets:Some(au.nals),is_keyframe:Some(true),
+            config:Some(AvccConfigExtended{hevc:false,avcc:AvccConfig{nal_size_len:4,sps_pps:au.parameter_sets},
+                video_latency:Duration::ZERO,width:32,height:32,respect_timestamps:true,view:None}),
+            header_buf:BytesMut::new(),chacha_tag_buf:BytesMut::new(),
+        }).await.is_ok());
+        wait_until(||s.screen_bytes.load(Ordering::Acquire)>256).await;
+        let current=ResourceController::new(ResourceManager::controller_owned(),
+            ResourceManager::accessory_owned(ResourceConstraint::UserInitiated,ResourceConstraint::Anytime));
+        let next=crate::bmw_resource_lab::candidate(&current,true,true,true,true).unwrap();
+        tx.assert_modes(next.serialize_to_state()).await.unwrap();
+        alt_stop.cancel();drop(alt);tx.drain_teardown_queue().await.unwrap();
+        let output=Arc::new(Output::default());
+        let source=output.clone();
+        let feed=tokio::spawn(async move {
+            let mut tick=tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut i=0;
+            loop {
+                tokio::select!{biased;_=source.stop.cancelled()=>break,_=tick.tick()=>{}}
+                // Synthetic input, not actual Android Auto; freshness ticks here
+                // stand in for the live video loop.
+                source.video_ready();
+                source.observe_pcm(&crate::bmw_audio_lab::pcm(i));
+                i+=1;
+            }
+        });
+        wait_until(||output.fresh()).await;
+        assert!(output.request());assert!(output.take_request());
+        output.granted.cancel();
+        let worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
+        wait_until(||s.audio_packets.load(Ordering::Acquire)>=86).await;
+        output.stop.cancel();
+        worker.await.unwrap().unwrap();feed.await.unwrap();
+        assert_eq!(s.alt_setups.load(Ordering::Acquire),1);
+        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),1);
+        assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+        assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
+        assert_eq!(s.records.load(Ordering::Acquire),2);
+        let captured=s.received_aac.lock().unwrap();
+        if let Some(path)=std::env::var_os("BMW_TEST17B_AAC_FILE"){
+            std::fs::write(path,&*captured).unwrap();
+        }
+        println!("TEST17B actual output worker: AltAudio teardown, second RECORD, 86 AAC units");
+        drop(captured);drop(screen);
+        s.stop.store(true,Ordering::Release);
+        peer.worker.take().unwrap().join().unwrap();
+        drop(tx);
+    }).await.unwrap();
 }
