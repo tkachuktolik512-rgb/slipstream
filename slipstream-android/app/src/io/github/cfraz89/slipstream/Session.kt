@@ -80,6 +80,25 @@ class Session(
         thread.start()
     }
 
+    private var lastMediaDiagnostic = ""
+    fun observeNowPlaying() {
+        val h = handle
+        if (!streamed || h == 0L) return
+        val observation = try {
+            MediaObservation.read(context)
+        } catch (_: RuntimeException) {
+            null
+        }
+        val state = observation?.status ?: -1
+        val diagnostic = "state=$state metadataAvailable=${observation != null}"
+        if (diagnostic != lastMediaDiagnostic) {
+            lastMediaDiagnostic = diagnostic
+            Log.i(TAG, "BMW TEST 13B: media observation $diagnostic")
+        }
+        Native.updateNowPlaying(h, state, observation?.title, observation?.artist,
+            observation?.duration ?: -1L, observation?.position ?: -1L, observation?.appName)
+    }
+
     fun stop() {
         Native.stopSession(handle)
     }
