@@ -286,6 +286,7 @@ class SlipstreamService : Service() {
             handler.postDelayed(this, 2000)
             if (session != null) {
                 observeAudioRoute()
+                session?.observeNowPlaying()
                 return
             }
             lastAudioObservation = ""
