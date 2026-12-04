@@ -367,26 +367,9 @@ pub async fn run_video_stream(
             ResourceConstraint::Anytime,
         ));
     }
-    // Request MainAudio only when it is offered and the negotiated constraints
-    // allow a user-initiated transfer; do not override phone or navigation modes.
-    if legacy_bmw
-        && (bmw_test_audio_choice(tx.info_cached(), StreamType::MainAudio).is_some()
-            || bmw_test_audio_choice(tx.info_cached(), StreamType::MainHighAudio).is_some())
-        && modes.main_audio.entity() != EntityEnum::Controller
-        && modes.main_audio.can_take(ResourceTransferPriority::UserInitiated)
-    {
-        modes.main_audio.take_by_controller(&Resource::take(
-            ResourceID::MainAudio,
-            ResourceTransferPriority::UserInitiated,
-            ResourceConstraint::Anytime,
-            ResourceConstraint::Anytime,
-        ));
-    }
-    tracing::info!(
-        main_audio = ?modes.main_audio,
-        can_take = modes.main_audio.can_take(ResourceTransferPriority::UserInitiated),
-        "BMW TEST 08: main audio ownership"
-    );
+    // TEST 09C: retain the accessory's main audio resource. The only diagnostic
+    // audio stream allowed is AltAudio; do not claim the main audio resource.
+    tracing::info!("BMW TEST 09C: main audio ownership unchanged");
     let initial_modes = modes.serialize_to_state();
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
@@ -423,33 +406,21 @@ pub async fn run_video_stream(
     let audio_ready = CancellationToken::new();
     let audio_stopped = CancellationToken::new();
     let _stop_audio_on_exit = audio_stopped.clone().drop_guard();
-    let mut _audio_guards = Vec::new();
+    let mut _audio_guard = None;
     if legacy_bmw {
-        // AltAudio is independent of main audio ownership. MainAudio and
-        // MainHighAudio share CatPlay's main slot, so never open both.
-        let mut main_audio_open = false;
-        for stream in [StreamType::AltAudio, StreamType::MainAudio, StreamType::MainHighAudio] {
-            let is_main = stream != StreamType::AltAudio;
-            if is_main && main_audio_open {
-                tracing::info!(?stream, "BMW TEST 08: main audio slot already open");
-                continue;
-            }
-            let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream.clone()) else {
-                tracing::info!(?stream, "BMW TEST 08: audio skipped: no advertised compatible AAC or PCM");
-                continue;
-            };
-            if is_main && initial_modes.main_audio != catplay_carplay::modes::ResourceState::ControllerHas {
-                tracing::info!(?stream, "BMW TEST 08: audio skipped: main audio not owned");
-                continue;
-            }
-            tracing::info!(?stream, ?format, ?kind, "BMW TEST 08: audio SETUP");
-            match tx.setup_audio(latency, stream.clone(), format, kind, None, Box::new(BmwTestSilence::new(samples, audio_ready.clone(), audio_stopped.clone()))).await {
+        let stream = StreamType::AltAudio;
+        if let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream) {
+            tracing::info!(?stream, ?format, ?kind, "BMW TEST 09C: single audio SETUP");
+            match tx.setup_audio(latency, stream, format, kind, None,
+                Box::new(BmwTestSilence::new(samples, audio_ready.clone(), audio_stopped.clone()))).await {
                 Ok(guard) => {
-                    tracing::info!(?stream, "BMW TEST 08: audio SETUP accepted");
-                    if is_main { main_audio_open = true; }
-                    _audio_guards.push(guard);
+                    _audio_guard = Some(guard);
+                    tracing::info!("BMW TEST 09C: single audio SETUP accepted");
                 }
-                Err(err) => tracing::warn!(?stream, ?err, "BMW TEST 08: audio SETUP failed"),
+                Err(err) => {
+                    audio_stopped.cancel();
+                    return Err(eyre!("BMW TEST 09C: audio SETUP failed: {err}"));
+                }
             }
         }
     }
@@ -459,7 +430,7 @@ pub async fn run_video_stream(
 
     let record_started = std::time::Instant::now();
     tx.record().await?;
-    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 08)");
+    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 09C)");
     let stream_started = std::time::Instant::now();
 
     let mut sent_keyframe = false;
@@ -486,11 +457,22 @@ pub async fn run_video_stream(
     loop {
         let encoded = match pending.take() {
             Some(frame) => frame,
-            None => match video_rx.recv().await {
-                Some(frame) => frame,
-                None => break,
+            None => tokio::select! {
+                biased;
+                err = tx.closed() => {
+                    audio_stopped.cancel();
+                    return Err(eyre!("BMW TEST 09C: transmitter closed: {err:?}"));
+                }
+                next = video_rx.recv() => match next {
+                    Some(frame) => frame,
+                    None => break,
+                }
             },
         };
+        if screen_guard.is_closed() {
+            audio_stopped.cancel();
+            return Err(eyre!("BMW TEST 09C: screen closed"));
+        }
         let data_len = encoded.data.len();
         let is_keyframe = encoded.keyframe;
 
@@ -553,11 +535,20 @@ pub async fn run_video_stream(
             chacha_tag_buf: BytesMut::new(),
         };
 
-        if let Err((err, _)) = screen_guard.push_frame(frame).await {
+        let push_result = tokio::select! {
+            biased;
+            err = tx.closed() => {
+                audio_stopped.cancel();
+                return Err(eyre!("BMW TEST 09C: transmitter closed during video: {err:?}"));
+            }
+            result = screen_guard.push_frame(frame) => result,
+        };
+        if let Err((err, _)) = push_result {
             // A closed screen socket means the accessory tore the session down - bail so the
             // caller can restart the whole flow from a fresh Bluetooth connection.
             if matches!(err, ScreenTransmitError::Closed) {
-                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 08: screen closed after RECORD");
+                audio_stopped.cancel();
+                tracing::warn!(elapsed = ?stream_started.elapsed(), frames_sent, dropped_full, "BMW TEST 09C: screen closed after RECORD");
                 return Err(eyre!("Screen socket closed by accessory"));
             }
             if matches!(err, ScreenTransmitError::NeedsKeyframe) {
@@ -574,9 +565,10 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
-            if frames_sent == 1 {
+            if _audio_guard.is_some() && !audio_ready.is_cancelled() &&
+                stream_started.elapsed() >= Duration::from_secs(2) {
                 audio_ready.cancel();
-                tracing::info!("BMW TEST 09: first video queued after RECORD; audio gate released");
+                tracing::info!("BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released");
             }
             sent_keyframe = true;
             requested_keyframe = false;
@@ -595,6 +587,7 @@ pub async fn run_video_stream(
         }
     }
 
+    audio_stopped.cancel();
     tracing::info!("Video stream ended");
     Ok(())
 }
