@@ -3,9 +3,10 @@
 use catplay_carplay::modes::{EntityEnum,Resource,ResourceConstraint,
     ResourceController,ResourceID,ResourceManager,ResourceTransferPriority};
 
-fn candidate(current:&ResourceController, proof:bool, mode_ack:bool,
+pub(crate) fn candidate(current:&ResourceController, proof:bool, mode_ack:bool,
     user_requested:bool, playing:bool)->Option<ResourceController> {
     if !proof || !mode_ack || !user_requested || !playing
+        || current.screen.entity()!=EntityEnum::Controller || current.turn_by_turn!=EntityEnum::None
         || current.phone_call!=EntityEnum::None || current.speech.entity!=EntityEnum::None {
         return None;
     }
