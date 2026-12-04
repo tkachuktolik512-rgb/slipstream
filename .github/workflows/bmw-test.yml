@@ -1,7 +1,7 @@
-name: BMW TEST 10 - WiFi iAP2 control
+name: BMW TEST 10 CHECK - Manual connection reset
 on:
   push:
-    branches: [bmw-test-10]
+    branches: [bmw-test-10-check]
   workflow_dispatch:
 permissions:
   contents: read
@@ -29,7 +29,7 @@ jobs:
         run: |
           set -euo pipefail
           unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
-          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder" "BMW TEST 10: tunnel control queued" "BMW TEST 10: WiFi peer proof verified" "BMW TEST 10: ChangeModes transaction" "BMW TEST 10: reasserting negotiated modes after tunnel proof"; do
+          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder" "BMW TEST 10: tunnel control queued" "BMW TEST 10: WiFi peer proof verified" "BMW TEST 10: ChangeModes transaction" "BMW TEST 10: reasserting negotiated modes after tunnel proof" "BMW CHECK: manual guard reset; one attempt permitted"; do
             grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
           done
       - name: Verify APK signature
@@ -39,6 +39,6 @@ jobs:
             target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
       - uses: actions/upload-artifact@v7
         with:
-          name: Slipstream-BMW-TEST10
+          name: Slipstream-BMW-TEST10-CHECK
           path: target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
           if-no-files-found: error
