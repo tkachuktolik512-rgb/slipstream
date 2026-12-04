@@ -11,7 +11,7 @@ use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
+use jni::objects::{GlobalRef, JByteArray, JByteBuffer, JClass, JObject, JString, JValue};
 use jni::sys::{jboolean, jint, jlong};
 use jni::{JNIEnv, JavaVM};
 use libslipstream::airplay::VideoCodec;
@@ -351,4 +351,28 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_updateNowPlaying
         title, artist, duration_ms:u32::try_from(duration).ok(),
         position_ms:u32::try_from(position).ok(),playback:Some(playback),app_name,
     }));
+}
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_requestAudioProbe(
+    _env: JNIEnv, _class: JClass, handle:jlong
+)->jboolean {
+    session(handle).is_some_and(|s|s.media_output.request()) as jboolean
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushMediaAudio(
+    env: JNIEnv, _class: JClass, handle:jlong, pcm:JByteArray, offset:jint, size:jint
+)->jboolean {
+    let Some(ctl)=session(handle)else{return 0;};
+    if offset<0||size<=0||size>38400||size%4!=0{return 0;}
+    let Ok(len)=env.get_array_length(&pcm)else{return 0;};
+    if len>38416||offset.checked_add(size).is_none_or(|end|end>len){return 0;}
+    let Ok(bytes)=env.convert_byte_array(&pcm)else{return 0;};
+    ctl.media_output.observe_pcm(&bytes[offset as usize..(offset+size) as usize]) as jboolean
+}
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_flushMediaAudio(
+    _env:JNIEnv,_class:JClass,handle:jlong
+){
+    if let Some(ctl)=session(handle){ctl.media_output.flush();}
 }
