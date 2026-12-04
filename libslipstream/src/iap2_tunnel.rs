@@ -357,7 +357,8 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 
 /// Reuse the existing link layer, but actively negotiate the control session
 /// on BMW once the accessory has opened its WiFi tunnel.
-pub(crate) async fn run<S>(iap2: Iap2<S>, peer: Option<TunnelPeer>, ready: CancellationToken)
+pub(crate) async fn run<S>(iap2: Iap2<S>, peer: Option<TunnelPeer>, ready: CancellationToken,
+    feed: Option<crate::now_playing::Feed>, metadata_gate: CancellationToken)
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let mut control = match peer {
@@ -377,6 +378,10 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
         }
     }
     let session_id = iap2.control_session_id().await.ok();
+    let mut subscription = crate::now_playing::Subscription::default();
+    let mut metadata_failed = false;
+    let mut metadata_tick = tokio::time::interval(Duration::from_secs(2));
+    metadata_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             received = iap2.receive_packet() => match received {
@@ -397,6 +402,15 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                         tracing::info!(id=?msg.message_id, params=msg.parameters.len(), "BMW TEST 10: tunnel control received");
                         let Some(state) = control.as_mut() else { continue };
                         let already_ready = state.phase == Phase::Ready;
+                        if already_ready && feed.is_some() && matches!(msg.message_id,
+                            ControlMessageId::StartNowPlayingUpdates | ControlMessageId::StopNowPlayingUpdates) {
+                            // Inspect only the requested field IDs and lengths, never song text.
+                            let groups: Vec<_> = msg.parameters.iter()
+                                .map(|p| (p.id.0, p.data.len(), p.data.iter().take(128).copied().collect::<Vec<_>>()))
+                                .collect();
+                            let valid = subscription.receive(&msg);
+                            tracing::info!(?groups, valid, "BMW TEST 13B: accessory playback subscription");
+                        }
                         let replies = match state.handle(msg) {
                             Ok(replies) => replies,
                             Err(err) => {
@@ -421,7 +435,23 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                     return;
                 }
             },
-            () = iap2.wait_for_link_work() => {}
+            () = iap2.wait_for_link_work() => {},
+            _ = metadata_tick.tick(), if feed.is_some() && metadata_gate.is_cancelled() && !metadata_failed => {
+                if let Some(snapshot) = feed.as_ref().and_then(|f| f.recent()) {
+                    if let Some(message) = subscription.update(&snapshot) {
+                        let group_count=message.parameters.len();
+                        let result=tokio::time::timeout(Duration::from_secs(1), send_control(&iap2,message)).await;
+                        match result {
+                            Ok(Ok(())) => tracing::info!(?snapshot.playback, group_count,
+                                "BMW TEST 13B: subscribed playback metadata queued"),
+                            _ => {
+                                metadata_failed=true;
+                                tracing::warn!("BMW TEST 13B: metadata send failed; updates disabled for session");
+                            }
+                        }
+                    }
+                }
+            }
         }
         if let Err(e) = iap2.maintain().await {
             tracing::warn!(?e, "iAP2 tunnel maintenance failed");
