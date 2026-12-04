@@ -15,7 +15,11 @@ use catplay_carplay::carplay_tx::{AirPlayTransmitter, AirPlayTransmitterProxyRef
 use catplay_carplay::msg::{Command, CommandIApSendMessage};
 use deku::prelude::*;
 use iap2_proto::iap2::Iap2;
-use iap2_proto::ops::control::{ControlMessage, ControlMessageId};
+use iap2_proto::ops::control::{ControlMessage, ControlMessageId, ControlMessageSet, GetParam, Parameter, ParameterId};
+use iap2_proto::packet::ControlByte;
+use openssl::{bn::BigNum, ecdsa::EcdsaSig, md::Md, pkcs7::Pkcs7,
+    pkey::{Id, PKey, Public}, pkey_ctx::PkeyCtx, rsa::Padding, x509::X509};
+use tokio_util::sync::CancellationToken;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
@@ -146,15 +150,233 @@ pub async fn start_session(
     Ok(iap2)
 }
 
-/// Service the tunnelled link for the life of the AirPlay session.
-///
-/// The link layer still needs driving - keepalives, retransmits and acknowledgement timers - or
-/// the accessory gives up on us exactly as it does over RFCOMM. Control messages are logged rather
-/// than acted on: what an accessory sends over this channel has never been captured.
-pub async fn run<S>(iap2: Iap2<S>)
-where
-    S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+/// Public certificate observed during the preceding Bluetooth session.
+/// The certificate is a continuity pin, not a trusted Apple root.
+pub(crate) struct TunnelPeer {
+    pub name: String,
+    pub certificate: Vec<u8>,
+}
+
+fn peer_key(certificate: &[u8]) -> eyre::Result<PKey<Public>> {
+    if certificate.is_empty() || certificate.len() > 16384 {
+        eyre::bail!("missing or oversized accessory certificate");
+    }
+    if let Ok(cert) = X509::from_der(certificate) {
+        return Ok(cert.public_key()?);
+    }
+    let container = Pkcs7::from_der(certificate)?;
+    let certs = container.signed().and_then(|signed| signed.certificates())
+        .ok_or_else(|| eyre::eyre!("no certificates in PKCS7"))?;
+    if certs.is_empty() || certs.len() > 16 {
+        eyre::bail!("invalid certificate count");
+    }
+    // A PKCS7 chain may contain issuer certificates; select a unique leaf.
+    // Do not assume the first certificate is the accessory's key.
+    let subjects: Vec<_> = certs.iter().map(|c| c.subject_name().to_der())
+        .collect::<Result<_, _>>()?;
+    let issuers: Vec<_> = certs.iter().map(|c| c.issuer_name().to_der())
+        .collect::<Result<_, _>>()?;
+    let leaves: Vec<_> = certs.iter().enumerate().filter(|(i, _)| {
+        !issuers.iter().enumerate().any(|(j, issuer)| *i != j && issuer == &subjects[*i])
+    }).map(|(_, c)| c).collect();
+    if leaves.len() != 1 {
+        eyre::bail!("ambiguous accessory certificate chain");
+    }
+    Ok(leaves[0].public_key()?)
+}
+
+fn challenge_len(key: &PKey<Public>) -> eyre::Result<usize> {
+    match key.id() {
+        Id::EC => Ok(32),
+        Id::RSA => Ok(20),
+        _ => eyre::bail!("unsupported accessory key type"),
+    }
+}
+
+// iAP2 challenge bytes are already a digest. Do not hash them again.
+// EC signatures may be DER or the 64-byte r||s wire representation.
+fn verify_proof(key: &PKey<Public>, digest: &[u8], signature: &[u8]) -> eyre::Result<bool> {
+    if signature.is_empty() || digest.len() != challenge_len(key)? {
+        return Ok(false);
+    }
+    match key.id() {
+        Id::EC => {
+            let ec = key.ec_key()?;
+            if let Ok(sig) = EcdsaSig::from_der(signature) {
+                if sig.verify(digest, &ec)? { return Ok(true); }
+            }
+            if signature.len() == 64 {
+                let sig = EcdsaSig::from_private_components(
+                    BigNum::from_slice(&signature[..32])?,
+                    BigNum::from_slice(&signature[32..])?,
+                )?;
+                return Ok(sig.verify(digest, &ec)?);
+            }
+            Ok(false)
+        }
+        Id::RSA => {
+            let mut ctx = PkeyCtx::new(key)?;
+            ctx.verify_init()?;
+            ctx.set_rsa_padding(Padding::PKCS1)?;
+            ctx.set_signature_md(Md::sha1())?;
+            Ok(ctx.verify(digest, signature).unwrap_or(false))
+        }
+        _ => Ok(false),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Phase {
+    Identification,
+    Certificate { serial_seen: bool },
+    Signature,
+    Ready,
+}
+
+struct TunnelControl {
+    phase: Phase,
+    name: String,
+    pinned_key: PKey<Public>,
+    challenge: Vec<u8>,
+    accepted: Vec<u16>,
+    session_uuid: String,
+}
+
+impl TunnelControl {
+    fn new(peer: TunnelPeer) -> eyre::Result<Self> {
+        let pinned_key = peer_key(&peer.certificate)?;
+        challenge_len(&pinned_key)?;
+        let mut bytes = [0u8; 16];
+        openssl::rand::rand_bytes(&mut bytes)?;
+        bytes[6] = (bytes[6] & 15) | 0x40;
+        bytes[8] = (bytes[8] & 63) | 0x80;
+        Ok(Self {
+            phase: Phase::Identification,
+            name: peer.name,
+            pinned_key,
+            challenge: Vec::new(),
+            accepted: Vec::new(),
+            session_uuid: uuid::Uuid::from_bytes(bytes).to_string().to_uppercase(),
+        })
+    }
+
+    fn accepts(&self, id: u16) -> bool {
+        self.accepted.contains(&id)
+    }
+
+    fn updates(&self) -> Vec<ControlMessage> {
+        let mut out = Vec::new();
+        // Keep the existing Slipstream name and clock. Do not invent phone,
+        // vehicle or navigation status. Optional messages require declaration.
+        if self.accepts(0x4e0c) {
+            out.push(ControlMessage::new(ControlMessageId::DeviceUUIDUpdate,
+                vec![Parameter::new(ParameterId(0), self.session_uuid.as_str())]));
+        }
+        if self.accepts(0x4e09) {
+            out.push(ControlMessage::device_information_update(&self.name));
+        }
+        let (secs, offset, dst) = crate::carplay_init::local_time();
+        if self.accepts(0x4e0b) || self.accepted.is_empty() {
+            out.push(ControlMessage::device_time_update(secs, offset, dst));
+        }
+        if self.accepts(0x4e0a) || self.accepted.is_empty() {
+            out.push(ControlMessage::device_language_update("en"));
+        }
+        if self.accepts(0x4e0d) || self.accepted.is_empty() {
+            out.push(ControlMessage::wireless_carplay_update(true));
+        }
+        out
+    }
+
+    fn handle(&mut self, msg: ControlMessage) -> eyre::Result<Vec<ControlMessage>> {
+        use ControlMessageId::*;
+        let id = msg.message_id;
+        match (&self.phase, id) {
+            (Phase::Identification, IdentificationInformation) => {
+                self.accepted = msg.parameters
+                    .get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE)
+                    .unwrap_or_default();
+                self.phase = Phase::Certificate { serial_seen: false };
+                Ok(vec![ControlMessage::identification_accepted(),
+                        ControlMessage::request_auth_certificate()])
+            }
+            (Phase::Certificate { serial_seen: false }, AccessoryAuthenticationSerialNumber) => {
+                self.phase = Phase::Certificate { serial_seen: true };
+                Ok(vec![ControlMessage::request_auth_certificate()])
+            }
+            (Phase::Certificate { .. }, AuthenticationCertificate) => {
+                let cert = msg.parameters.get_param::<Vec<u8>>(ParameterId::AUTH_DATA)
+                    .ok_or_else(|| eyre::eyre!("no certificate data"))?;
+                let key = peer_key(&cert)?;
+                if !key.public_eq(&self.pinned_key) {
+                    eyre::bail!("WiFi accessory key differs from Bluetooth");
+                }
+                self.challenge = vec![0; challenge_len(&key)?];
+                openssl::rand::rand_bytes(&mut self.challenge)?;
+                self.phase = Phase::Signature;
+                Ok(vec![ControlMessage::authentication_challenge(&self.challenge)])
+            }
+            (Phase::Signature, AuthenticationResponse) => {
+                let signature = msg.parameters.get_param::<Vec<u8>>(ParameterId::AUTH_DATA)
+                    .unwrap_or_default();
+                if !verify_proof(&self.pinned_key, &self.challenge, &signature)? {
+                    eyre::bail!("WiFi accessory signature did not verify");
+                }
+                self.challenge.clear();
+                self.phase = Phase::Ready;
+                let mut out = vec![ControlMessage::authentication_succeeded()];
+                out.extend(self.updates());
+                Ok(out)
+            }
+            (_, AuthenticationFailed | IdentificationRejected | CancelIdentification) => {
+                eyre::bail!("accessory refused tunnel control negotiation: {id:?}");
+            }
+            (Phase::Ready, StartNowPlayingUpdates) => {
+                Ok(vec![ControlMessage::now_playing_update()])
+            }
+            // No WiFi credential re-request, fabricated authentication success,
+            // or guessed replies to unsupported subscriptions.
+            _ => {
+                tracing::info!(?id, phase=?self.phase, "BMW TEST 10: no control response for message");
+                Ok(Vec::new())
+            }
+        }
+    }
+}
+
+async fn send_control<S>(iap2: &Iap2<S>, message: ControlMessage) -> eyre::Result<()>
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
+    let id = message.message_id;
+    let payload = message.to_bytes()?;
+    let session_id = iap2.control_session_id().await?;
+    iap2.send_packet(ControlByte::with_ack(), session_id, payload).await?;
+    tracing::info!(?id, "BMW TEST 10: tunnel control queued");
+    Ok(())
+}
+
+/// Reuse the existing link layer, but actively negotiate the control session
+/// on BMW once the accessory has opened its WiFi tunnel.
+pub(crate) async fn run<S>(iap2: Iap2<S>, peer: Option<TunnelPeer>, ready: CancellationToken)
+where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
+{
+    let mut control = match peer {
+        Some(peer) => match TunnelControl::new(peer) {
+            Ok(control) => Some(control),
+            Err(err) => {
+                tracing::warn!(?err, "BMW TEST 10: no usable Bluetooth certificate pin; tunnel passive");
+                None
+            }
+        },
+        None => None,
+    };
+    if control.is_some() {
+        if let Err(err) = send_control(&iap2, ControlMessage::start_identification()).await {
+            tracing::warn!(?err, "BMW TEST 10: start identification failed");
+            return;
+        }
+    }
+    let session_id = iap2.control_session_id().await.ok();
     loop {
         tokio::select! {
             received = iap2.receive_packet() => match received {
@@ -163,19 +385,35 @@ where
                         tracing::warn!("Accessory re-sent SYN on the tunnel; ending");
                         return;
                     }
-                    match ControlMessage::from_bytes((&packet.payload, 0)) {
-                        Ok((_, msg)) => tracing::info!(
-                            id = ?msg.message_id,
-                            params = msg.parameters.len(),
-                            payload = %loggable(msg.message_id, &packet.payload),
-                            "iAP2 tunnel: control message"
-                        ),
-                        // Session data other than control - HID, say - goes nowhere else.
-                        Err(_) => tracing::info!(
-                            bytes = packet.payload.len(),
-                            payload = %hex(&packet.payload),
-                            "iAP2 tunnel: non-control session data"
-                        ),
+                    if Some(packet.header.session_id) != session_id {
+                        tracing::info!(session=packet.header.session_id, bytes=packet.payload.len(), "iAP2 tunnel: non-control data");
+                        continue;
+                    }
+                    let Ok((_, messages)) = ControlMessageSet::from_bytes((&packet.payload, 0)) else {
+                        tracing::warn!(bytes=packet.payload.len(), "BMW TEST 10: malformed tunnel control payload");
+                        continue;
+                    };
+                    for msg in messages.messages {
+                        tracing::info!(id=?msg.message_id, params=msg.parameters.len(), "BMW TEST 10: tunnel control received");
+                        let Some(state) = control.as_mut() else { continue };
+                        let already_ready = state.phase == Phase::Ready;
+                        let replies = match state.handle(msg) {
+                            Ok(replies) => replies,
+                            Err(err) => {
+                                tracing::warn!(?err, "BMW TEST 10: tunnel control failed; no auth success sent");
+                                return;
+                            }
+                        };
+                        for reply in replies {
+                            if let Err(err) = send_control(&iap2, reply).await {
+                                tracing::warn!(?err, "BMW TEST 10: control send failed");
+                                return;
+                            }
+                        }
+                        if !already_ready && state.phase == Phase::Ready {
+                            tracing::info!("BMW TEST 10: WiFi peer proof verified; initial control updates queued");
+                            ready.cancel();
+                        }
                     }
                 }
                 Err(e) => {
@@ -183,7 +421,6 @@ where
                     return;
                 }
             },
-            // Pure, cancellation-safe; the transmitting half must not be inside the select.
             () = iap2.wait_for_link_work() => {}
         }
         if let Err(e) = iap2.maintain().await {
@@ -193,15 +430,84 @@ where
     }
 }
 
-/// A message's bytes for the log, except those that carry the unit's WiFi password.
-fn loggable(id: ControlMessageId, payload: &[u8]) -> String {
-    match id {
-        ControlMessageId::AccessoryWiFiConfigurationInformation
-        | ControlMessageId::CarPlayStartSession => String::from("(withheld)"),
-        _ => hex(payload),
-    }
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use openssl::{ec::{EcGroup, EcKey}, nid::Nid, rsa::Rsa, x509::X509NameBuilder,
+        asn1::Asn1Time, hash::MessageDigest, pkey::Private};
 
-fn hex(bytes: &[u8]) -> String {
-    bytes.iter().map(|b| format!("{b:02x}")).collect()
+    fn certificate(key: &PKey<Private>) -> Vec<u8> {
+        let mut name = X509NameBuilder::new().unwrap();
+        name.append_entry_by_text("CN", "TEST 10 synthetic accessory").unwrap();
+        let name = name.build();
+        let mut cert = X509::builder().unwrap();
+        cert.set_version(2).unwrap();
+        cert.set_subject_name(&name).unwrap();
+        cert.set_issuer_name(&name).unwrap();
+        cert.set_pubkey(key).unwrap();
+        cert.set_not_before(&Asn1Time::days_from_now(0).unwrap()).unwrap();
+        cert.set_not_after(&Asn1Time::days_from_now(1).unwrap()).unwrap();
+        cert.sign(key, MessageDigest::sha256()).unwrap();
+        cert.build().to_der().unwrap()
+    }
+
+    fn ec_key() -> PKey<Private> {
+        PKey::from_ec_key(EcKey::generate(&EcGroup::from_curve_name(Nid::X9_62_PRIME256V1).unwrap()).unwrap()).unwrap()
+    }
+
+    fn data(id: ControlMessageId, bytes: &[u8]) -> ControlMessage {
+        ControlMessage::new(id, vec![Parameter::new(ParameterId::AUTH_DATA, bytes)])
+    }
+
+    #[test]
+    fn bmw_test10_control_requires_peer_proof() {
+        use ControlMessageId::*;
+        let key = ec_key();
+        let cert = certificate(&key);
+        let mut state = TunnelControl::new(TunnelPeer { name:"TEST".into(), certificate:cert.clone() }).unwrap();
+        assert!(state.handle(data(AuthenticationResponse, &[1;64])).unwrap().is_empty());
+        let reply = state.handle(ControlMessage::new(IdentificationInformation, vec![])).unwrap();
+        assert_eq!(reply.iter().map(|r|r.message_id).collect::<Vec<_>>(),
+            vec![IdentificationAccepted, RequestAuthenticationCertificate]);
+        let wrong_cert = certificate(&ec_key());
+        assert!(state.handle(data(AuthenticationCertificate,&wrong_cert)).is_err());
+        let reply = state.handle(data(AuthenticationCertificate,&cert)).unwrap();
+        assert_eq!(reply[0].message_id, RequestAuthenticationChallengeResponse);
+        assert_eq!(state.challenge.len(),32);
+        assert!(state.handle(data(AuthenticationResponse,&[])).is_err());
+        let wrong = EcdsaSig::sign(&[42;32],&key.ec_key().unwrap()).unwrap().to_der().unwrap();
+        assert!(state.handle(data(AuthenticationResponse,&wrong)).is_err());
+        let sig = EcdsaSig::sign(&state.challenge,&key.ec_key().unwrap()).unwrap();
+        let mut raw = vec![0u8;64];
+        let r = sig.r().to_vec();
+        let s = sig.s().to_vec();
+        raw[32-r.len()..32].copy_from_slice(&r);
+        raw[64-s.len()..].copy_from_slice(&s);
+        let reply = state.handle(data(AuthenticationResponse,&raw)).unwrap();
+        assert_eq!(reply[0].message_id, AuthenticationSucceeded);
+        assert_eq!(state.phase, Phase::Ready);
+        assert!(!reply.iter().any(|r| r.message_id == RequestAccessoryWiFiConfigurationInformation));
+        for message in reply {
+            let encoded=message.to_bytes().unwrap();
+            let (_, decoded)=ControlMessage::from_bytes((&encoded,0)).unwrap();
+            assert_eq!(decoded.message_id,message.message_id);
+        }
+        eprintln!("BMW TEST 10: control negotiation, key pin and negative proof cases passed");
+    }
+
+    #[test]
+    fn bmw_test10_rsa_prehashed_proof() {
+        let key = PKey::from_rsa(Rsa::generate(2048).unwrap()).unwrap();
+        let public = peer_key(&certificate(&key)).unwrap();
+        let digest = [7u8;20];
+        let mut signer = PkeyCtx::new(&key).unwrap();
+        signer.sign_init().unwrap();
+        signer.set_rsa_padding(Padding::PKCS1).unwrap();
+        signer.set_signature_md(Md::sha1()).unwrap();
+        let mut signature=Vec::new();
+        signer.sign_to_vec(&digest,&mut signature).unwrap();
+        assert!(verify_proof(&public,&digest,&signature).unwrap());
+        assert!(!verify_proof(&public,&[8;20],&signature).unwrap());
+        eprintln!("BMW TEST 10: RSA prehashed challenge proof passed");
+    }
 }
