@@ -326,3 +326,29 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_resetConnectionG
     tracing::info!("BMW CHECK: manual guard reset; one attempt permitted");
     1
 }
+
+
+/// Metadata only: no audio samples, permissions or transport changes here.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_updateNowPlaying(
+    mut env: JNIEnv, _class: JClass, handle: jlong, status: jint,
+    title: JString, artist: JString, duration: jlong, position: jlong, app_name: JString,
+) {
+    use libslipstream::now_playing::{Playback,Snapshot};
+    let Some(ctl)=session(handle) else { return };
+    let playback=match status {
+        0=>Playback::Stopped,
+        1=>Playback::Playing,
+        2=>Playback::Paused,
+        _=>{ctl.now_playing.replace(None);return;}
+    };
+    // Bound data before retaining it. Android passes at most 240 UTF-16 code units.
+    let mut field=|s:&JString| string(&mut env,s).filter(|s|s.len()<=1024);
+    let title=field(&title);
+    let artist=field(&artist);
+    let app_name=field(&app_name);
+    ctl.now_playing.replace(Some(Snapshot {
+        title, artist, duration_ms:u32::try_from(duration).ok(),
+        position_ms:u32::try_from(position).ok(),playback:Some(playback),app_name,
+    }));
+}
