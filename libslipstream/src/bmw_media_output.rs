@@ -1,0 +1,171 @@
+//! TEST17B: per-session PCM bridge and bounded, manually requested media trial.
+//! This does not establish BMW firmware compatibility. No automatic 102 SETUP.
+use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+use catplay_carplay::{audio::{AudioRecorder,AudioSinkBox},
+    carplay_tx::{AirPlayTransmitter,AirPlayTransmitterProxyRef},
+    msg::{AudioFormat,AudioType,StreamType},rtsp_frame::RtspResult};
+use tokio_util::sync::CancellationToken;
+use crate::media_audio::MediaAudio;
+
+#[derive(Default)]
+struct Readiness { video:Option<Instant>,pcm:Option<Instant>,requested:bool,consumed:bool }
+#[derive(Default)]
+pub struct Output {
+    ready:Mutex<Readiness>,
+    pub bridge:Arc<MediaAudio>,
+    pub started:AtomicBool,
+    pub granted:CancellationToken,
+    pub stop:CancellationToken,
+}
+fn fresh(t:Option<Instant>)->bool { t.is_some_and(|v|v.elapsed()<Duration::from_secs(2)) }
+impl Output {
+    pub fn video_ready(&self) {if let Ok(mut r)=self.ready.lock(){r.video=Some(Instant::now());}}
+    pub fn observe_pcm(&self,pcm:&[u8])->bool {
+        if self.stop.is_cancelled() || pcm.is_empty() || pcm.len()>38400 || pcm.len()%4!=0 {return false;}
+        if let Ok(mut r)=self.ready.lock(){r.pcm=Some(Instant::now());}else{return false;}
+        self.bridge.push_pcm(pcm)
+    }
+    pub fn flush(&self) {
+        if let Ok(mut r)=self.ready.lock(){r.pcm=None;}
+        self.bridge.flush();
+    }
+    pub fn fresh(&self)->bool {
+        !self.stop.is_cancelled() && self.ready.lock().is_ok_and(|r|fresh(r.video)&&fresh(r.pcm))
+    }
+    pub fn request(&self)->bool {
+        if self.stop.is_cancelled(){return false;}
+        if let Ok(mut r)=self.ready.lock(){
+            if fresh(r.video)&&fresh(r.pcm)&&!r.requested&&!r.consumed {r.requested=true;return true;}
+        }
+        false
+    }
+    pub fn take_request(&self)->bool {
+        if let Ok(mut r)=self.ready.lock(){
+            if r.requested&&!r.consumed{
+                r.consumed=true;
+                return fresh(r.video)&&fresh(r.pcm)&&!self.stop.is_cancelled();
+            }
+        }
+        false
+    }
+}
+pub(crate) struct Recorder {
+    sink:Option<Arc<Mutex<AudioSinkBox<i16>>>>,
+    bridge:Arc<MediaAudio>,
+    gate:CancellationToken,
+    stop:CancellationToken,
+    worker:Option<tokio::task::JoinHandle<()>>,
+}
+impl Recorder {
+    pub(crate) fn new(bridge:Arc<MediaAudio>,gate:CancellationToken,stop:CancellationToken)->Self {
+        Self{sink:None,bridge,gate,stop,worker:None}
+    }
+}
+impl AudioRecorder for Recorder {
+    type Sample=i16;
+    fn init(&mut self,sink:AudioSinkBox<i16>)->RtspResult<()> {
+        self.sink=Some(Arc::new(Mutex::new(sink)));Ok(())
+    }
+    fn start(&mut self){
+        self.stop(false);
+        let Some(sink)=self.sink.clone()else{return};
+        let bridge=self.bridge.clone();let gate=self.gate.clone();let stop=self.stop.clone();
+        self.worker=Some(tokio::spawn(async move{
+            tokio::select!{biased;_=stop.cancelled()=>return,_=gate.cancelled()=>{}}
+            let mut tick=tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut first=true;
+            loop {
+                tokio::select!{biased;_=stop.cancelled()=>break,_=tick.tick()=>{}}
+                let Ok(mut s)=sink.lock()else{break};
+                if stop.is_cancelled(){break;}
+                if s.writable()>=882 {
+                    let mut pcm=bridge.tick();
+                    // Diagnostic volume cap; retain both channels independently.
+                    for v in &mut pcm {*v/=4;}
+                    if first&&pcm.iter().any(|&v|v!=0){
+                        first=false;
+                        tracing::info!("BMW TEST 17B: nonzero PCM written to encoder");
+                    }
+                    s.write(&pcm);
+                }
+            }
+        }));
+    }
+    fn stop(&mut self,_drain:bool){if let Some(w)=self.worker.take(){w.abort();}}
+}
+impl Drop for Recorder {fn drop(&mut self){self.stop(false);}}
+
+pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre::Result<()> {
+    use eyre::eyre;
+    let gate=CancellationToken::new();
+    let _stop=output.stop.clone().drop_guard();
+    let bridge=output.bridge.clone();
+    struct Disable(Arc<MediaAudio>);
+    impl Drop for Disable {fn drop(&mut self){self.0.disable();}}
+    let _disable=Disable(bridge.clone());
+    if !output.fresh(){return Err(eyre!("stale PCM or video before SETUP"));}
+    bridge.pending();
+    let recorder=Recorder::new(bridge.clone(),gate.clone(),output.stop.clone());
+    tracing::info!("BMW TEST 17B: opening MainHighAudio once");
+    let audio=tokio::select!{
+        biased;
+        _=output.stop.cancelled()=>return Err(eyre!("media cancelled")),
+        v=tokio::time::timeout(Duration::from_secs(6),tx.setup_audio(Duration::from_millis(100),
+            StreamType::MainHighAudio,AudioFormat::AAC_LC_44100_STEREO,AudioType::Media,None,Box::new(recorder)))=>v??,
+    };
+    tracing::info!("BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released");
+    if !output.fresh(){return Err(eyre!("PCM/video stale after SETUP"));}
+    tokio::select!{
+        biased;
+        _=output.stop.cancelled()=>return Err(eyre!("media cancelled")),
+        v=tokio::time::timeout(Duration::from_secs(3),tx.record())=>v??,
+    }
+    if !output.fresh()||!bridge.accept(){return Err(eyre!("media gate not ready"));}
+    gate.cancel();
+    output.started.store(true,Ordering::Release);
+    tracing::info!("BMW TEST 17B: RECORD2 acknowledged; PCM gate open");
+    tokio::select!{_=output.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
+    output.stop.cancel();
+    drop(audio);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn bmw17b_manual_fresh_one_shot(){
+        let o=Output::default();
+        assert!(!o.request());o.video_ready();
+        assert!(!o.request());assert!(!o.observe_pcm(&[0;4]));
+        assert!(o.request());assert!(!o.request());assert!(o.take_request());assert!(!o.take_request());
+        assert_eq!(o.bridge.status(),crate::media_audio::UNAVAILABLE);
+        o.flush();assert!(!o.fresh());
+        o.stop.cancel();assert!(!o.request());
+    }
+    #[tokio::test]
+    async fn bmw17b_recorder_gated(){
+        use catplay_carplay::audio::AudioSink;
+        use std::sync::atomic::AtomicUsize;
+        struct Count(Arc<AtomicUsize>);
+        impl AudioSink for Count {
+            type Sample=i16;
+            fn writable(&mut self)->usize{8192}
+            fn write(&mut self,pcm:&[i16]){assert!(pcm.iter().all(|v|v.abs()<=8192));self.0.fetch_add(pcm.len(),Ordering::SeqCst);}
+        }
+        let count=Arc::new(AtomicUsize::new(0));
+        let bridge=Arc::new(MediaAudio::default());bridge.pending();assert!(bridge.accept());
+        let gate=CancellationToken::new();let stop=CancellationToken::new();
+        let mut r=Recorder::new(bridge,gate.clone(),stop.clone());
+        r.init(Box::new(Count(count.clone()))).unwrap();r.start();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst),0);
+        gate.cancel();tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(count.load(Ordering::SeqCst)>0);
+        stop.cancel();r.worker.take().unwrap().await.unwrap();
+        let n=count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(count.load(Ordering::SeqCst),n);
+    }
+}
