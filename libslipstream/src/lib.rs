@@ -9,3 +9,7 @@ pub mod iap2_tunnel;
 pub mod sdp;
 pub mod usb_schema;
 pub mod uuid;
+
+// TEST 12 has no path into production or Android APKs.
+#[cfg(test)]
+mod bmw_media_lab;
