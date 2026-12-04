@@ -8,7 +8,6 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use backon::{ConstantBuilder, Retryable};
 use catplay_carplay::video::AvccConfig;
 use eyre::{Result, eyre};
 use iap2_proto::iap2::Iap2;
@@ -113,10 +112,6 @@ impl SessionCtl {
     }
 }
 
-/// How hard to try the AirPlay endpoint before giving up on the session.
-const AIRPLAY_CONNECT_ATTEMPTS: usize = 4;
-const AIRPLAY_CONNECT_DELAY: Duration = Duration::from_millis(500);
-
 /// How long a keyframe request waits for its answer before the next is passed on: up to 1 s.
 const KEYFRAME_ANSWER_POLL: Duration = Duration::from_millis(10);
 const KEYFRAME_ANSWER_POLLS: usize = 100;
@@ -152,22 +147,11 @@ async fn connect_airplay_endpoint(
     mac_address: String,
 ) -> Result<AirPlayConnection> {
     tracing::info!("Connecting to AirPlay endpoint {addr}");
-    (move || {
-        libslipstream::airplay::connect_airplay(
-            addr,
-            remote_homekit_id,
-            device_id.clone(),
-            mac_address.clone(),
-        )
-    })
-    .retry(
-        ConstantBuilder::new()
-            .with_delay(AIRPLAY_CONNECT_DELAY)
-            .with_max_times(AIRPLAY_CONNECT_ATTEMPTS),
+    libslipstream::airplay::connect_airplay(
+        addr, remote_homekit_id, device_id, mac_address,
     )
-    .notify(|e, delay| tracing::warn!("AirPlay connect to {addr} failed ({e}); retry in {delay:?}"))
     .await
-    .map_err(|e| eyre!("AirPlay endpoint {addr} never came up: {e}"))
+    .map_err(|e| eyre!("BMW TEST 09C: AirPlay endpoint {addr} failed; retry disabled: {e}"))
 }
 
 /// The endpoint the accessory named over iAP2, or the one it invites us to on its network.
