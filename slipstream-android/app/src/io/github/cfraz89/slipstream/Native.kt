@@ -68,6 +68,9 @@ object Native {
         artist: String?, duration: Long, position: Long, appName: String?)
 
     @JvmStatic
+    external fun requestAudioProbe(handle: Long): Boolean
+
+    @JvmStatic
     external fun stopSession(handle: Long)
 
     /** [iface] null reports a failed join, with [detail] the reason; else the MAC. */
