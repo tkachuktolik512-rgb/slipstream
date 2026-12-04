@@ -58,6 +58,12 @@ object Native {
     ): Long
 
     @JvmStatic
+    external fun connectionGuardUsed(): Boolean
+
+    @JvmStatic
+    external fun resetConnectionGuard(): Boolean
+
+    @JvmStatic
     external fun stopSession(handle: Long)
 
     /** [iface] null reports a failed join, with [detail] the reason; else the MAC. */
