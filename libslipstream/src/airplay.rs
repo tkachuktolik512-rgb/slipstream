@@ -412,9 +412,7 @@ pub async fn run_video_stream(
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
     // Only the specifically advertised BMW stereo format is eligible. No fallbacks.
     let media_output = media_output.filter(|_| legacy_bmw &&
-        tx.info_cached().audio_formats.iter().any(|entry| entry.stream_type == StreamType::MainHighAudio
-            && entry.audio_type.as_ref() == Some(&AudioType::Media)
-            && entry.audio_output_formats.as_ref().is_some_and(|f| f.contains(AudioFormat::AAC_LC_44100_STEREO))));
+        crate::bmw_audio_policy::legacy_media_supported(&tx.info_cached().audio_formats));
     let _media_session_stop = media_output.as_ref().map(|o| o.stop.clone().drop_guard());
     let command_output = media_output.clone();
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
