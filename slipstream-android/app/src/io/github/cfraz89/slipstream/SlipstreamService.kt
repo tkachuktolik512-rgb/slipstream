@@ -9,6 +9,10 @@ import android.bluetooth.BluetoothDevice
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.IBinder
@@ -90,6 +94,32 @@ class SlipstreamService : Service() {
     /** When the relinks in the last [RELINK_WINDOW_MS] went, oldest first. */
     private val relinks = ArrayDeque<Long>()
     private var pendingRelink: Runnable? = null
+    private var lastAudioObservation = ""
+    private fun observeAudioRoute() {
+        try {
+            val manager = getSystemService(AudioManager::class.java) ?: return
+            val attributes = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_MEDIA)
+                .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build()
+            val outputs = manager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+                .map { it.type }.sorted()
+            val route = if (Build.VERSION.SDK_INT >= 33) {
+                manager.getAudioDevicesForAttributes(attributes).map { it.type }.sorted().toString()
+            } else "unavailable"
+            val detail = "musicActive=${manager.isMusicActive} expectedMediaRoute=$route availableOutputs=$outputs speakerType=${AudioDeviceInfo.TYPE_BUILTIN_SPEAKER} a2dpType=${AudioDeviceInfo.TYPE_BLUETOOTH_A2DP}"
+            if (detail != lastAudioObservation) {
+                lastAudioObservation = detail
+                Log.i(TAG, "BMW TEST 12D: Android audio route $detail")
+            }
+        } catch (e: RuntimeException) {
+            val detail = "route unavailable: ${e.javaClass.simpleName}"
+            if (detail != lastAudioObservation) {
+                lastAudioObservation = detail
+                Log.w(TAG, "BMW TEST 12D: $detail")
+            }
+        }
+    }
+
     private var guardLatched = false
     private var retryNotBefore = 0L
     private lateinit var stopAction: Notification.Action
@@ -254,7 +284,11 @@ class SlipstreamService : Service() {
     private val watch = object : Runnable {
         override fun run() {
             handler.postDelayed(this, 2000)
-            if (session != null) return
+            if (session != null) {
+                observeAudioRoute()
+                return
+            }
+            lastAudioObservation = ""
             val unit = bluetooth.headUnit()
             if (Native.connectionGuardUsed()) {
                 latchGuard(unit)
