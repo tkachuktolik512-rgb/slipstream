@@ -30,6 +30,10 @@ fn runtime() -> &'static tokio::runtime::Runtime {
     })
 }
 
+// One attempt per explicit arm. Both starting and rearming are serialized by
+// the sessions mutex so a reset cannot allow two concurrent native sessions.
+static ATTEMPTED: AtomicBool = AtomicBool::new(false);
+
 fn sessions() -> &'static Mutex<HashMap<jlong, Arc<SessionCtl>>> {
     static SESSIONS: OnceLock<Mutex<HashMap<jlong, Arc<SessionCtl>>>> = OnceLock::new();
     SESSIONS.get_or_init(Default::default)
@@ -191,17 +195,11 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startSession(
     codec: jint,
 ) -> jlong {
     static NEXT: AtomicI64 = AtomicI64::new(1);
-    // Diagnostic build: one connection attempt per native process, even on failure.
-    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     // SAFETY: the app hands over a socket fd it no longer uses.
     let iap = unsafe { std::os::unix::net::UnixStream::from_raw_fd(iap_fd) };
     let (Ok(vm), Ok(callbacks)) = (env.get_java_vm(), env.new_global_ref(callbacks)) else {
         return 0;
     };
-    if ATTEMPTED.swap(true, Ordering::AcqRel) {
-        tracing::warn!("BMW TEST 09C: subsequent native connection blocked; stop app after a failed test");
-        return 0;
-    }
     let name = string(&mut env, &name).unwrap_or_else(|| String::from("slipstream"));
     let address = string(&mut env, &bluetooth_address).unwrap_or_default();
     let params = SessionParams {
@@ -219,7 +217,14 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startSession(
 
     let handle = NEXT.fetch_add(1, Ordering::Relaxed);
     let ctl = Arc::new(SessionCtl::default());
-    sessions().lock().unwrap().insert(handle, ctl.clone());
+    {
+        let mut active = sessions().lock().unwrap();
+        if !active.is_empty() || ATTEMPTED.swap(true, Ordering::AcqRel) {
+            tracing::warn!("BMW TEST 09C: subsequent native connection blocked; manual reset required");
+            return 0;
+        }
+        active.insert(handle, ctl.clone());
+    }
     let platform = Arc::new(JavaPlatform { vm, callbacks });
 
     runtime().spawn(async move {
@@ -298,4 +303,26 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_pushFrame(
     // SAFETY: a direct buffer of `capacity` bytes that the encoder keeps until this returns.
     let data = unsafe { std::slice::from_raw_parts(ptr.add(offset), size) };
     ctl.push_frame(data, keyframe != 0, codec_config != 0);
+}
+
+
+/// The UI may show the armed/used state even after a native session ended.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_connectionGuardUsed(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    ATTEMPTED.load(Ordering::Acquire) as jboolean
+}
+
+/// Rearm once, only when no native session is active. Called by the service
+/// exclusively after the user requests Retry and its cooldown has elapsed.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_resetConnectionGuard(
+    _env: JNIEnv, _class: JClass,
+) -> jboolean {
+    let active = sessions().lock().unwrap();
+    if !active.is_empty() { return 0; }
+    ATTEMPTED.store(false, Ordering::Release);
+    tracing::info!("BMW CHECK: manual guard reset; one attempt permitted");
+    1
 }
