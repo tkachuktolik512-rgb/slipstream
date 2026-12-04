@@ -187,6 +187,23 @@ mod tests {
     }
 
     #[test]
+    fn bmw15_probe_requires_video_playback_and_one_explicit_request() {
+        let feed = Feed::default();
+        assert!(!feed.request_probe());
+        feed.mark_probe_video();
+        assert!(!feed.request_probe());
+        feed.replace(Some(Snapshot { playback:Some(Playback::Paused), ..Snapshot::default() }));
+        assert!(!feed.request_probe());
+        feed.replace(Some(Snapshot { playback:Some(Playback::Playing), ..Snapshot::default() }));
+        assert!(feed.request_probe());
+        assert!(feed.probe_requested());
+        assert!(!feed.request_probe());
+        feed.replace(None);
+        assert!(!feed.probe_conditions());
+        assert!(!Feed::default().probe_requested());
+    }
+
+    #[test]
     fn bmw_test13_exact_playing_packet() {
         let mut sub=Subscription::default();
         assert!(sub.receive(&subscribe(&[],&[0,1])));
