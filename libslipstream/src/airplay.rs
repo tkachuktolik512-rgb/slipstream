@@ -84,9 +84,14 @@ pub struct AirPlayConnection {
     pub hevc_expected: bool,
     tunnel_peer: Option<crate::iap2_tunnel::TunnelPeer>,
     now_playing: Option<crate::now_playing::Feed>,
+    media_output: Option<std::sync::Arc<crate::bmw_media_output::Output>>,
 }
 
 impl AirPlayConnection {
+    pub fn with_media_output(mut self, output: std::sync::Arc<crate::bmw_media_output::Output>) -> Self {
+        self.media_output = Some(output);
+        self
+    }
     pub fn with_now_playing(mut self, feed: crate::now_playing::Feed) -> Self {
         self.now_playing = Some(feed);
         self
@@ -213,6 +218,7 @@ pub async fn connect_airplay(
         hevc_expected,
         tunnel_peer: None,
         now_playing: None,
+        media_output: None,
     })
 }
 
@@ -363,6 +369,7 @@ pub async fn run_video_stream(
         hevc_expected: _,
         tunnel_peer,
         now_playing,
+        media_output,
     } = conn;
 
     let legacy_bmw = tx.info_cached().manufacturer.eq_ignore_ascii_case("BMW")
@@ -403,6 +410,13 @@ pub async fn run_video_stream(
     let now_playing = if legacy_bmw { now_playing } else { None };
     let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
+    // Only the specifically advertised BMW stereo format is eligible. No fallbacks.
+    let media_output = media_output.filter(|_| legacy_bmw &&
+        tx.info_cached().audio_formats.iter().any(|entry| entry.stream_type == StreamType::MainHighAudio
+            && entry.audio_type.as_ref() == Some(&AudioType::Media)
+            && entry.audio_output_formats.as_ref().is_some_and(|f| f.contains(AudioFormat::AAC_LC_44100_STEREO))));
+    let _media_session_stop = media_output.as_ref().map(|o| o.stop.clone().drop_guard());
+    let command_output = media_output.clone();
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
             Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx, now_playing, metadata_gate).await,
@@ -419,6 +433,7 @@ pub async fn run_video_stream(
         tunnel,
         handover,
         mode_state_tx,
+        command_output,
     )));
 
     // Reassert the latest negotiated state once, after the control session's
@@ -484,6 +499,41 @@ pub async fn run_video_stream(
     tx.record().await?;
     tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 10)");
     let stream_started = std::time::Instant::now();
+    // Only after a manual, permitted modesChanged acknowledged by the receiver
+    // will the worker replace AltAudio. Keep video independent of audio negotiation.
+    let media_trial = media_output.clone();
+    let media_tx = tx.clone();
+    let media_alt_stop = audio_stopped.clone();
+    let media_alt_guard = _audio_guard.take();
+    let alt_was_open = media_alt_guard.is_some();
+    let _media_worker = abort_on_drop(tokio::spawn(async move {
+        let Some(output) = media_trial else {
+            // Preserve the previous AltAudio lifetime on noneligible sessions.
+            let _guard = media_alt_guard;
+            std::future::pending::<()>().await;
+            return;
+        };
+        let _stop = output.stop.clone().drop_guard();
+        tokio::select! {
+            biased;
+            _ = output.stop.cancelled() => return,
+            _ = output.granted.cancelled() => {}
+        }
+        if !output.fresh() { return; }
+        media_alt_stop.cancel();
+        drop(media_alt_guard);
+        match tokio::time::timeout(Duration::from_secs(3), media_tx.drain_teardown_queue()).await {
+            Ok(Ok(())) => tracing::info!("BMW TEST 17B: AltAudio teardown drained"),
+            result => {
+                tracing::warn!(?result, "BMW TEST 17B: AltAudio teardown not confirmed; stop");
+                return;
+            }
+        }
+        if let Err(err) = crate::bmw_media_output::run(media_tx, output.clone()).await {
+            tracing::warn!(?err, "BMW TEST 17B: media trial failed; stop session, no retry");
+        }
+    }));
+    let media_cancel = media_output.as_ref().map(|o| o.stop.clone()).unwrap_or_default();
 
     let mut sent_keyframe = false;
     // Set while a keyframe request is outstanding, so a sustained stall asks once rather than
@@ -518,6 +568,10 @@ pub async fn run_video_stream(
                 err = tx.closed() => {
                     audio_stopped.cancel();
                     return Err(eyre!("BMW TEST 09C: transmitter closed: {err:?}"));
+                }
+                _ = media_cancel.cancelled() => {
+                    audio_stopped.cancel();
+                    return Err(eyre!("BMW TEST 17B: media trial ended; no automatic reconnect"));
                 }
                 next = video_rx.recv() => match next {
                     Some(frame) => frame,
@@ -597,6 +651,10 @@ pub async fn run_video_stream(
                 audio_stopped.cancel();
                 return Err(eyre!("BMW TEST 09C: transmitter closed during video: {err:?}"));
             }
+            _ = media_cancel.cancelled() => {
+                audio_stopped.cancel();
+                return Err(eyre!("BMW TEST 17B: media trial ended"));
+            }
             result = screen_guard.push_frame(frame) => result,
         };
         if let Err((err, _)) = push_result {
@@ -621,7 +679,7 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
-            if _audio_guard.is_some() && !audio_ready.is_cancelled() &&
+            if alt_was_open && !audio_ready.is_cancelled() &&
                 stream_started.elapsed() >= Duration::from_secs(2) {
                 audio_ready.cancel();
                 tracing::info!("BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released");
@@ -630,6 +688,10 @@ pub async fn run_video_stream(
                 tunnel_observer.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(20) {
                 metadata_allowed.cancel();
                 tracing::info!("BMW TEST 13B: metadata gate open after stable video and mode acknowledgment");
+            }
+            if stream_started.elapsed() >= Duration::from_secs(30) && metadata_allowed.is_cancelled()
+                && mode_ack.is_cancelled() && tunnel_observer.is_cancelled() && dropped_full == 0 {
+                if let Some(output) = &media_output { output.video_ready(); }
             }
             sent_keyframe = true;
             requested_keyframe = false;
@@ -643,7 +705,7 @@ pub async fn run_video_stream(
                 frames_sent, dropped_full,
                 tunnel_proof_queued = tunnel_observer.is_cancelled(),
                 modes_reassertion_ack = mode_ack.is_cancelled(),
-                alt_audio_open = _audio_guard.is_some(),
+                alt_audio_open = alt_was_open && !audio_stopped.is_cancelled(),
                 alt_audio_gate = audio_ready.is_cancelled(),
                 ?state,
                 "BMW TEST 12D: audio readiness snapshot (no new SETUP)"
@@ -723,6 +785,26 @@ async fn wait_for_first_keyframe(
     }
 }
 
+fn bmw17b_modes_valid(m: &ResourceController) -> bool {
+    m.screen.entity() == EntityEnum::Controller && m.main_audio.entity() == EntityEnum::Controller
+        && m.phone_call == EntityEnum::None && m.speech.entity == EntityEnum::None
+        && m.turn_by_turn == EntityEnum::None
+}
+fn bmw17b_resource_candidate(current: &ResourceController) -> Option<ResourceController> {
+    if current.screen.entity() != EntityEnum::Controller || current.phone_call != EntityEnum::None
+        || current.speech.entity != EntityEnum::None || current.turn_by_turn != EntityEnum::None {
+        return None;
+    }
+    let mut next = *current;
+    if next.main_audio.entity() != EntityEnum::Controller &&
+        (!next.main_audio.can_take(ResourceTransferPriority::UserInitiated) ||
+         !next.main_audio.take_by_controller(&Resource::take(ResourceID::MainAudio,
+             ResourceTransferPriority::UserInitiated, ResourceConstraint::Anytime, ResourceConstraint::Anytime))) {
+        return None;
+    }
+    Some(next)
+}
+
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
 /// real iPhone to proxy to, each command just needs acknowledging: ChangeModes gets a mode-state
 /// response, everything else an OK. Touch arrives here too, as `HidSendReport` reports.
@@ -735,6 +817,7 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
     mode_state_tx: tokio::sync::watch::Sender<catplay_carplay::modes::AirPlayModeState>,
+    media_output: Option<std::sync::Arc<crate::bmw_media_output::Output>>,
 ) {
     let mut touching = [false; 2];
     let mut voice_down = false;
@@ -755,7 +838,59 @@ async fn handle_accessory_commands(
             "Accessory HID device"
         );
     }
-    while let Some(mut cmd) = tx.pop_command().await {
+    let mut pending: Option<std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>> = None;
+    let mut claimed = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut cmd = tokio::select! {
+            response = async { pending.as_mut().expect("pending modesChanged").as_mut().await }, if pending.is_some() => {
+                pending = None;
+                let output = media_output.as_ref().expect("media output");
+                match response {
+                    Ok(resp) if resp.status == HttpStatus::Ok => {
+                        tracing::info!(cseq=?resp.cseq, "BMW TEST 17B: modesChanged RTSP OK");
+                        if output.fresh() && bmw17b_modes_valid(&modes) {output.granted.cancel();}
+                        else {output.stop.cancel();return;}
+                    }
+                    result => {
+                        tracing::warn!(?result, "BMW TEST 17B: modesChanged not acknowledged");
+                        output.stop.cancel();return;
+                    }
+                }
+                continue;
+            }
+            _ = tick.tick(), if media_output.is_some() => {
+                let output = media_output.as_ref().unwrap();
+                if claimed && (!bmw17b_modes_valid(&modes) || !output.fresh()) {
+                    tracing::warn!("BMW TEST 17B: ownership or fresh media/video lost; stop");
+                    output.stop.cancel();return;
+                }
+                if !claimed && output.take_request() {
+                    let Some(next) = bmw17b_resource_candidate(&modes) else {
+                        tracing::warn!(?modes, "BMW TEST 17B: denied by current resource constraints");
+                        output.stop.cancel();return;
+                    };
+                    let state = next.serialize_to_state();
+                    let command = Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
+                    match tx.send_command_noresp(&command, Duration::from_secs(2)) {
+                        Ok(response) => {
+                            modes = next;
+                            mode_state_tx.send_replace(state);
+                            claimed = true;
+                            pending = Some(Box::pin(response));
+                            tracing::info!(?state, "BMW TEST 17B: modesChanged queued");
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "BMW TEST 17B: mode request failed");
+                            output.stop.cancel();return;
+                        }
+                    }
+                }
+                continue;
+            }
+            cmd = tx.pop_command() => match cmd { Some(cmd) => cmd, None => break },
+        };
         tracing::info!("BMW TEST 01: accessory command: {:?}", cmd.command().get_type());
         match cmd.command() {
             Command::ChangeModes(change) => {
@@ -766,6 +901,10 @@ async fn handle_accessory_commands(
                 mode_state_tx.send_replace(after);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
+                }
+                if claimed && !bmw17b_modes_valid(&modes) {
+                    if let Some(output) = &media_output {output.stop.cancel();}
+                    return;
                 }
             }
             Command::ForceKeyFrame(_) => {
