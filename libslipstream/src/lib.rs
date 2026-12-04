@@ -26,3 +26,6 @@ mod bmw_audio_lab;
 mod now_playing;
 #[cfg(test)]
 mod bmw_resource_lab;
+
+#[cfg(test)]
+mod bmw_proxy_lab;
