@@ -237,11 +237,13 @@ struct BmwTestSilence {
     sink: Option<std::sync::Arc<std::sync::Mutex<AudioSinkBox<i16>>>>,
     worker: Option<tokio::task::JoinHandle<()>>,
     samples_per_tick: usize,
+    ready: CancellationToken,
+    stopped: CancellationToken,
 }
 
 impl BmwTestSilence {
-    fn new(samples_per_tick: usize) -> Self {
-        Self { sink: None, worker: None, samples_per_tick }
+    fn new(samples_per_tick: usize, ready: CancellationToken, stopped: CancellationToken) -> Self {
+        Self { sink: None, worker: None, samples_per_tick, ready, stopped }
     }
 }
 
@@ -257,12 +259,26 @@ impl AudioRecorder for BmwTestSilence {
         self.stop(false);
         let Some(sink) = self.sink.clone() else { return };
         let silence = vec![0i16; self.samples_per_tick];
+        let ready = self.ready.clone();
+        let stopped = self.stopped.clone();
         self.worker = Some(tokio::spawn(async move {
+            // SETUP may call start() before RECORD. No PCM enters the RTP
+            // queue until both the RECORD response and first video enqueue.
+            tokio::select! {
+                biased;
+                _ = stopped.cancelled() => return,
+                _ = ready.cancelled() => {}
+            }
             let mut tick = tokio::time::interval(Duration::from_millis(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
-                tick.tick().await;
+                tokio::select! {
+                    biased;
+                    _ = stopped.cancelled() => break,
+                    _ = tick.tick() => {}
+                }
                 let Ok(mut sink) = sink.lock() else { break };
+                if stopped.is_cancelled() { break; }
                 if sink.writable() >= silence.len() {
                     sink.write(&silence);
                 }
@@ -404,6 +420,9 @@ pub async fn run_video_stream(
 
     // Keep accepted audio guards alive until the video session ends.
     // An optional audio rejection must not make the video-only path fatal.
+    let audio_ready = CancellationToken::new();
+    let audio_stopped = CancellationToken::new();
+    let _stop_audio_on_exit = audio_stopped.clone().drop_guard();
     let mut _audio_guards = Vec::new();
     if legacy_bmw {
         // AltAudio is independent of main audio ownership. MainAudio and
@@ -424,7 +443,7 @@ pub async fn run_video_stream(
                 continue;
             }
             tracing::info!(?stream, ?format, ?kind, "BMW TEST 08: audio SETUP");
-            match tx.setup_audio(latency, stream.clone(), format, kind, None, Box::new(BmwTestSilence::new(samples))).await {
+            match tx.setup_audio(latency, stream.clone(), format, kind, None, Box::new(BmwTestSilence::new(samples, audio_ready.clone(), audio_stopped.clone()))).await {
                 Ok(guard) => {
                     tracing::info!(?stream, "BMW TEST 08: audio SETUP accepted");
                     if is_main { main_audio_open = true; }
@@ -555,6 +574,10 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
+            if frames_sent == 1 {
+                audio_ready.cancel();
+                tracing::info!("BMW TEST 09: first video queued after RECORD; audio gate released");
+            }
             sent_keyframe = true;
             requested_keyframe = false;
         }
@@ -840,6 +863,115 @@ fn abort_on_drop(handle: tokio::task::JoinHandle<()>) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn bmw_test09_audio_gate_and_stop() {
+        use catplay_carplay::audio::AudioSink;
+        use std::sync::{Arc, atomic::{AtomicUsize, Ordering}};
+        struct CountingSink(Arc<AtomicUsize>);
+        impl AudioSink for CountingSink {
+            type Sample = i16;
+            fn writable(&mut self) -> usize { 8192 }
+            fn write(&mut self, pcm: &[i16]) {
+                assert!(pcm.iter().all(|&s| s == 0));
+                self.0.fetch_add(pcm.len(), Ordering::SeqCst);
+            }
+        }
+        let count = Arc::new(AtomicUsize::new(0));
+        let ready = CancellationToken::new();
+        let stopped = CancellationToken::new();
+        let mut rec = BmwTestSilence::new(160, ready.clone(), stopped.clone());
+        rec.init(Box::new(CountingSink(count.clone()))).unwrap();
+        rec.start();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(count.load(Ordering::SeqCst), 0, "PCM leaked before RECORD gate");
+        ready.cancel();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while count.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }).await.expect("PCM after gate");
+        stopped.cancel();
+        // Await the worker itself: prove that cancellation ends the producer.
+        tokio::time::timeout(Duration::from_secs(2), rec.worker.take().unwrap())
+            .await.expect("worker stopped").expect("worker did not panic");
+        let last = count.load(Ordering::SeqCst);
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(count.load(Ordering::SeqCst), last);
+        eprintln!("BMW TEST 09 gate: zero samples before ready; worker stopped");
+
+        // A failed session that never reached RECORD must never emit PCM.
+        let count = Arc::new(AtomicUsize::new(0));
+        let stopped = CancellationToken::new();
+        let mut rec = BmwTestSilence::new(160, CancellationToken::new(), stopped.clone());
+        rec.init(Box::new(CountingSink(count.clone()))).unwrap();
+        rec.start();
+        stopped.cancel();
+        tokio::time::timeout(Duration::from_secs(2), rec.worker.take().unwrap())
+            .await.expect("pre-RECORD cancellation").unwrap();
+        assert_eq!(count.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn bmw_test09_rtp_aac_roundtrip() {
+        use catplay_carplay::audio::{AudioStreamBasicDescription as Asbd, AudioSink,
+            codec::{AudioEncoderFactory, AudioDecoder, AudioDecoderFactory,
+                runtime::{AudioEncoderDispatch, AudioDecoderDispatch}}};
+        use catplay_carplay::rtp::{AsRtpPacket, RtpCipher, RtpAesCbcDecoder,
+            RtpChaChaDecoder, RTP_PACKET_MAX, RTP_HEADER_SIZE, record::{RtpRecorder, RtpSink}};
+        use std::num::NonZeroUsize;
+
+        // Test actual recorder serialization, not a separately invented packet.
+        for (rate, channels, eld, stream) in [
+            (16000u32, 1u32, true, StreamType::MainAudio),
+            (24000, 1, true, StreamType::MainAudio),
+            (44100, 2, true, StreamType::AltAudio),
+            (44100, 2, false, StreamType::MainHighAudio),
+        ] {
+            for mode in 0..3 {
+                // Synthetic keys exclusively for offline tests, no network socket.
+                let (tx, mut rx) = match mode {
+                    0 => (RtpCipher::None, RtpCipher::None),
+                    1 => (RtpCipher::AesCbc(RtpAesCbcDecoder::new(&[1;16], &[2;16])),
+                          RtpCipher::AesCbc(RtpAesCbcDecoder::new(&[1;16], &[2;16]))),
+                    _ => (RtpCipher::ChaCha(RtpChaChaDecoder::new([3;32], 42, false)),
+                          RtpCipher::ChaCha(RtpChaChaDecoder::new([3;32], 42, true))),
+                };
+                let output = if eld { Asbd::fill_aac_eld(rate, channels) }
+                    else { Asbd::fill_aac_lc(rate, channels) };
+                let input = Asbd::fill_pcm(rate, 16, 16, channels as u8, false);
+                let enc = AudioEncoderDispatch::new(input, output).expect("encoder");
+                let mut dec = AudioDecoderDispatch::new(output).expect("decoder");
+                let samples = NonZeroUsize::new((output.frames_per_packet * channels) as usize).unwrap();
+                let (mut recorder, ring) = RtpRecorder::new(enc, stream, samples,
+                    NonZeroUsize::new(channels as usize).unwrap(), tx);
+                let mut sink = RtpSink::new(ring, samples, || {});
+                let pcm = vec![0i16; samples.get()];
+                let mut decoded = vec![0i16; samples.get()*2];
+                let mut packets = Vec::new();
+                for _ in 0..32 {
+                    sink.write(&pcm);
+                    recorder.drain(|batch| {
+                        packets.extend(batch.iter().map(|p| p.to_vec()));
+                    }).expect("RTP packet generation");
+                }
+                assert_eq!(packets.len(), 32);
+                for (i, packet) in packets.iter_mut().enumerate() {
+                    assert!(packet.len() > RTP_HEADER_SIZE && packet.len() <= RTP_PACKET_MAX);
+                    let p = rx.decode(packet).expect("RTP decrypt/parse");
+                    let h = p.header();
+                    assert_eq!(h.version, 2);
+                    assert_eq!(h.payload_type, stream as u8);
+                    assert_eq!(h.sequence_number, i as u16);
+                    assert_eq!(h.timestamp, i as u32 * output.frames_per_packet);
+                    let (n, _) = dec.decode(p.payload(), &mut decoded).expect("AAC payload decode");
+                    assert!(n > 0 && n <= decoded.len());
+                }
+                eprintln!("BMW TEST 09 RTP local roundtrip passed {rate} Hz {channels}ch ELD={eld} cipher={mode}");
+            }
+        }
+    }
+
 
     // Run before building the APK: verify the exact four formats announced
     // by the BMW, including RAW AAC-ELD with a 480-sample frame.
