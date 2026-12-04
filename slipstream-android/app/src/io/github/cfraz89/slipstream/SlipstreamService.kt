@@ -36,6 +36,8 @@ class SlipstreamService : Service() {
          */
         const val ACTION_DISCONNECT = "io.github.cfraz89.slipstream.DISCONNECT"
         const val WAITING = "Waiting for the head unit"
+        const val CHECK = "CHECK CONNECTION"
+        private const val GUARD_COOLDOWN_MS = 30_000L
         private const val BLOCKED_CHANNEL = "blocked"
         private const val BLOCKED_ID = 4
 
@@ -88,6 +90,8 @@ class SlipstreamService : Service() {
     /** When the relinks in the last [RELINK_WINDOW_MS] went, oldest first. */
     private val relinks = ArrayDeque<Long>()
     private var pendingRelink: Runnable? = null
+    private var guardLatched = false
+    private var retryNotBefore = 0L
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
 
@@ -97,7 +101,7 @@ class SlipstreamService : Service() {
         Profiles.settle(this)
         createChannel(this)
         stopAction = action("Turn off", ACTION_STOP, 0)
-        retryAction = action("Retry", ACTION_RETRY, 1)
+        retryAction = action("Reset / Retry once", ACTION_RETRY, 1)
         notification = Notification.Builder(this, CHANNEL)
             .setContentTitle(applicationInfo.loadLabel(packageManager))
             .setContentText(WAITING)
@@ -119,6 +123,11 @@ class SlipstreamService : Service() {
             // A unit dials iAP only on a fresh link, and may carry it on a channel we dial then
             // too: give it a moment to dial first.
             bluetooth.setOnUnitLinked { unit ->
+                // A fresh link is not permission to clear the one-shot guard.
+                if (session == null && Native.connectionGuardUsed()) {
+                    latchGuard(unit)
+                    return@setOnUnitLinked
+                }
                 // A fresh link: give it the full wait before renewing it.
                 gaveUpOn = null
                 disconnected = null
@@ -168,7 +177,23 @@ class SlipstreamService : Service() {
      * Whether [Variant.blocker] keeps [unit] from a session. If so, says so in a notification that
      * alerts: the connection one is silent.
      */
+    private fun latchGuard(unit: BluetoothDevice?) {
+        if (unit != null) gaveUpOn = unit
+        pendingRelink?.let(handler::removeCallbacks)
+        pendingRelink = null
+        if (!guardLatched) {
+            guardLatched = true
+            retryNotBefore = now() + GUARD_COOLDOWN_MS
+            Log.w(TAG, "BMW CHECK: session ended; auto reconnect paused")
+            status("$CHECK — stopped. Retry once after 30 s", true)
+        }
+    }
+
     private fun blocked(unit: BluetoothDevice): Boolean {
+        if (session == null && Native.connectionGuardUsed()) {
+            latchGuard(unit)
+            return true
+        }
         val manager = getSystemService(NotificationManager::class.java)
         val blocker = Variant.blocker(this)
         if (blocker == null) {
@@ -196,6 +221,21 @@ class SlipstreamService : Service() {
 
     /** A fresh start with the head unit given up on: its link renewed. */
     private fun retry() {
+        if (session != null) return
+        if (Native.connectionGuardUsed()) {
+            if (!guardLatched) latchGuard(gaveUpOn ?: bluetooth.headUnit())
+            val remaining = retryNotBefore - now()
+            if (remaining > 0) {
+                status("$CHECK — wait ${(remaining + 999) / 1000} s, then retry", true)
+                return
+            }
+            if (!Native.resetConnectionGuard()) {
+                status("$CHECK — previous session still closing", true)
+                return
+            }
+            guardLatched = false
+            Log.i(TAG, "BMW CHECK: explicit retry requested")
+        }
         cyclesLeft = MAX_CYCLES
         val unit = gaveUpOn ?: bluetooth.headUnit()
         gaveUpOn = null
@@ -216,6 +256,10 @@ class SlipstreamService : Service() {
             handler.postDelayed(this, 2000)
             if (session != null) return
             val unit = bluetooth.headUnit()
+            if (Native.connectionGuardUsed()) {
+                latchGuard(unit)
+                return
+            }
             if (!Variant.canPage()) {
                 // Nothing to do until the head unit links: its link coming up is the cue. A unit given
                 // up on is left alone until it relinks or the user retries.
@@ -276,7 +320,7 @@ class SlipstreamService : Service() {
         }
         session?.let { current ->
             // A unit carries iAP2 on the channel it opened over one we dialled, if it opens one.
-            if (sessionDialled && !dialled && now() - sessionStarted < DIALLED_SETUP_MS) {
+            if (!Native.connectionGuardUsed() && sessionDialled && !dialled && now() - sessionStarted < DIALLED_SETUP_MS) {
                 Log.i(TAG, "The head unit dialled in; dropping the channel we dialled")
                 session = null
                 current.stop()
@@ -299,13 +343,12 @@ class SlipstreamService : Service() {
                 disconnecting = false
                 disconnected = unit
                 gaveUpOn = unit
-                status("Disconnected from ${name(unit)}", true)
+                latchGuard(unit)
                 return@Session
             }
             if (ended.streamed) cyclesLeft = MAX_CYCLES
-            // The head unit only dials iAP on a fresh link, and stays connected after a session
-            // ends; cycle it so the next one can start, however many have failed.
-            relinkAfterSession(unit)
+            // The diagnostic guard is intentionally latched after any native attempt.
+            latchGuard(unit)
         }
         session = started
         try {
@@ -314,6 +357,8 @@ class SlipstreamService : Service() {
             Log.e(TAG, "Could not start a session", e)
             Bluetooth.closeQuietly(socket)
             session = null
+            if (Native.connectionGuardUsed()) latchGuard(unit)
+            else status("Connection failed: ${e.message}", true)
         }
     }
 
