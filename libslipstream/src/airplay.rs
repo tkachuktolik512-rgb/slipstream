@@ -83,9 +83,21 @@ pub struct AirPlayConnection {
     /// Whether an iPhone would send this accessory HEVC - see [`expects_hevc`].
     pub hevc_expected: bool,
     tunnel_peer: Option<crate::iap2_tunnel::TunnelPeer>,
+    media_audio: Option<std::sync::Arc<crate::media_audio::MediaAudio>>,
 }
 
 impl AirPlayConnection {
+    /// Set up a per-session Android Auto media bridge. The actual SETUP
+    /// result, not the advertised capability, enables the AA media sink.
+    pub fn with_media_audio(mut self, bridge: std::sync::Arc<crate::media_audio::MediaAudio>) -> Self {
+        let mut modes = ResourceController::from_change_modes(&self.tx.info_cached().modes);
+        if prepare_bmw_media(self.tx.info_cached(), &mut modes) {
+            bridge.pending();
+        }
+        self.media_audio = Some(bridge);
+        self
+    }
+
     /// Associate this WiFi session with the public certificate seen over Bluetooth.
     pub fn with_tunnel_peer(mut self, name: String, certificate: Vec<u8>) -> Self {
         self.tunnel_peer = Some(crate::iap2_tunnel::TunnelPeer { name, certificate });
@@ -206,6 +218,7 @@ pub async fn connect_airplay(
         view,
         hevc_expected,
         tunnel_peer: None,
+        media_audio: None,
     })
 }
 
@@ -249,11 +262,16 @@ struct BmwTestSilence {
     samples_per_tick: usize,
     ready: CancellationToken,
     stopped: CancellationToken,
+    media: Option<std::sync::Arc<crate::media_audio::MediaAudio>>,
 }
 
 impl BmwTestSilence {
     fn new(samples_per_tick: usize, ready: CancellationToken, stopped: CancellationToken) -> Self {
-        Self { sink: None, worker: None, samples_per_tick, ready, stopped }
+        Self { sink: None, worker: None, samples_per_tick, ready, stopped, media: None }
+    }
+    fn with_media(mut self, bridge: std::sync::Arc<crate::media_audio::MediaAudio>) -> Self {
+        self.media = Some(bridge);
+        self
     }
 }
 
@@ -271,6 +289,7 @@ impl AudioRecorder for BmwTestSilence {
         let silence = vec![0i16; self.samples_per_tick];
         let ready = self.ready.clone();
         let stopped = self.stopped.clone();
+        let media = self.media.clone();
         self.worker = Some(tokio::spawn(async move {
             // SETUP may call start() before RECORD. No PCM enters the RTP
             // queue until both the RECORD response and first video enqueue.
@@ -290,7 +309,12 @@ impl AudioRecorder for BmwTestSilence {
                 let Ok(mut sink) = sink.lock() else { break };
                 if stopped.is_cancelled() { break; }
                 if sink.writable() >= silence.len() {
-                    sink.write(&silence);
+                    if let Some(media) = &media {
+                        let samples = media.tick();
+                        sink.write(&samples);
+                    } else {
+                        sink.write(&silence);
+                    }
                 }
             }
         }));
@@ -338,6 +362,33 @@ fn bmw_test_audio_choice(info: &InfoMessageResponse, stream: StreamType)
     None
 }
 
+// Use precisely the BMW-advertised stereo media format. Respect the
+// accessory's resource constraints; don't take over a call or Siri.
+struct MediaCleanup(Option<std::sync::Arc<crate::media_audio::MediaAudio>>);
+impl Drop for MediaCleanup {
+    fn drop(&mut self) { if let Some(bridge) = &self.0 { bridge.disable(); } }
+}
+
+fn prepare_bmw_media(info: &InfoMessageResponse, modes: &mut ResourceController) -> bool {
+    let bmw = info.manufacturer.eq_ignore_ascii_case("BMW")
+        || info.model.to_ascii_lowercase().contains("nbtevo");
+    if !bmw || modes.phone_call != EntityEnum::None || modes.speech.entity != EntityEnum::None {
+        return false;
+    }
+    let supported = info.audio_formats.iter().any(|entry|
+        entry.stream_type == StreamType::MainHighAudio
+        && entry.audio_type == Some(AudioType::Media)
+        && entry.audio_output_formats.as_ref().is_some_and(|formats|
+            formats.contains(AudioFormat::AAC_LC_44100_STEREO)));
+    if !supported { return false; }
+    if modes.main_audio.entity() == EntityEnum::Controller { return true; }
+    if !modes.main_audio.can_take(ResourceTransferPriority::UserInitiated) { return false; }
+    modes.main_audio.take_by_controller(&Resource::take(
+        ResourceID::MainAudio, ResourceTransferPriority::UserInitiated,
+        ResourceConstraint::Anytime, ResourceConstraint::Anytime))
+        && modes.main_audio.entity() == EntityEnum::Controller
+}
+
 pub async fn run_video_stream(
     conn: AirPlayConnection,
     codec: VideoCodec,
@@ -355,6 +406,7 @@ pub async fn run_video_stream(
         view,
         hevc_expected: _,
         tunnel_peer,
+        media_audio,
     } = conn;
 
     let legacy_bmw = tx.info_cached().manufacturer.eq_ignore_ascii_case("BMW")
@@ -380,10 +432,18 @@ pub async fn run_video_stream(
         ));
         tracing::info!(?screen_before, after=?modes.screen, granted, "BMW TEST 10: initial screen resource negotiation");
     }
-    // TEST 09C: retain the accessory's main audio resource. The only diagnostic
-    // audio stream allowed is AltAudio; do not claim the main audio resource.
-    tracing::info!("BMW TEST 09C: main audio ownership unchanged");
+    let media_selected = media_audio.as_ref().is_some_and(|bridge|
+        bridge.status() == crate::media_audio::PENDING &&
+        prepare_bmw_media(tx.info_cached(), &mut modes));
+    if !media_selected {
+        if let Some(bridge) = &media_audio { bridge.disable(); }
+    }
+    tracing::info!(media_selected, main_audio=?modes.main_audio, "BMW TEST 11: negotiated media ownership");
     let initial_modes = modes.serialize_to_state();
+    let audio_ready = CancellationToken::new();
+    let audio_stopped = CancellationToken::new();
+    let _stop_audio_on_exit = audio_stopped.clone().drop_guard();
+    let _media_cleanup = MediaCleanup(media_audio.clone());
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
     let tunnel_used = tunnel.when_used();
@@ -407,6 +467,8 @@ pub async fn run_video_stream(
         tunnel,
         handover,
         mode_state_tx,
+        if media_selected { media_audio.clone() } else { None },
+        audio_stopped.clone(),
     )));
 
     // Reassert the latest negotiated state once, after the control session's
@@ -437,11 +499,29 @@ pub async fn run_video_stream(
 
     // Keep accepted audio guards alive until the video session ends.
     // An optional audio rejection must not make the video-only path fatal.
-    let audio_ready = CancellationToken::new();
-    let audio_stopped = CancellationToken::new();
-    let _stop_audio_on_exit = audio_stopped.clone().drop_guard();
     let mut _audio_guard = None;
-    if legacy_bmw {
+    if media_selected {
+        let bridge = media_audio.as_ref().expect("selected bridge").clone();
+        if !audio_stopped.is_cancelled() {
+            let recorder = BmwTestSilence::new(882, audio_ready.clone(), audio_stopped.clone())
+                .with_media(bridge.clone());
+            match tx.setup_audio(latency, StreamType::MainHighAudio,
+                AudioFormat::AAC_LC_44100_STEREO, AudioType::Media, None,
+                Box::new(recorder)).await {
+                Ok(guard) => {
+                    if !audio_stopped.is_cancelled() && bridge.accept() {
+                        _audio_guard = Some(guard);
+                        tracing::info!("BMW TEST 11: single MainHighAudio SETUP accepted");
+                    }
+                }
+                Err(err) => {
+                    bridge.disable();
+                    audio_stopped.cancel();
+                    tracing::warn!(?err, "BMW TEST 11: media SETUP rejected; no second audio stream");
+                }
+            }
+        }
+    } else if legacy_bmw {
         let stream = StreamType::AltAudio;
         if let Some((format, kind, samples)) = bmw_test_audio_choice(tx.info_cached(), stream) {
             tracing::info!(?stream, ?format, ?kind, "BMW TEST 09C: single audio SETUP");
@@ -489,6 +569,9 @@ pub async fn run_video_stream(
     // The held keyframe goes out first, so the stream opens on it.
     let mut pending = Some(first_frame);
     loop {
+        if media_selected && audio_stopped.is_cancelled() {
+            _audio_guard.take();
+        }
         let encoded = match pending.take() {
             Some(frame) => frame,
             None => tokio::select! {
@@ -694,6 +777,8 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
     mode_state_tx: tokio::sync::watch::Sender<catplay_carplay::modes::AirPlayModeState>,
+    media_audio: Option<std::sync::Arc<crate::media_audio::MediaAudio>>,
+    audio_stopped: CancellationToken,
 ) {
     let mut touching = [false; 2];
     let mut voice_down = false;
@@ -722,6 +807,15 @@ async fn handle_accessory_commands(
                 let resp = modes.process_request_to_response(change);
                 let after = modes.serialize_to_state();
                 tracing::info!(?before, ?change, ?after, ?resp, "BMW TEST 10: ChangeModes transaction");
+                if let Some(bridge) = &media_audio {
+                    if modes.main_audio.entity() != EntityEnum::Controller ||
+                        modes.phone_call != EntityEnum::None ||
+                        modes.speech.entity != EntityEnum::None {
+                        bridge.disable();
+                        audio_stopped.cancel();
+                        tracing::info!("BMW TEST 11: audio resource released; media stopped");
+                    }
+                }
                 mode_state_tx.send_replace(after);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
