@@ -352,3 +352,10 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_updateNowPlaying
         position_ms:u32::try_from(position).ok(),playback:Some(playback),app_name,
     }));
 }
+
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_requestAudioProbe(
+    _env: JNIEnv, _class: JClass, handle: jlong,
+) -> jboolean {
+    session(handle).is_some_and(|ctl| ctl.now_playing.request_probe()) as jboolean
+}
