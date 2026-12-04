@@ -99,6 +99,11 @@ class Session(
             observation?.duration ?: -1L, observation?.position ?: -1L, observation?.appName)
     }
 
+    fun requestAudioProbe(): Boolean {
+        val h = handle
+        return streamed && h != 0L && Native.requestAudioProbe(h)
+    }
+
     fun stop() {
         Native.stopSession(handle)
     }
