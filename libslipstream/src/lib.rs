@@ -21,3 +21,8 @@ mod bmw_rtsp_lab;
 mod media_audio;
 #[cfg(test)]
 mod bmw_audio_lab;
+
+#[cfg(test)]
+mod now_playing;
+#[cfg(test)]
+mod bmw_resource_lab;
