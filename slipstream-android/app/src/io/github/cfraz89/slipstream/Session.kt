@@ -52,6 +52,11 @@ class Session(
         pump("slipstream-iap-rx", socket.inputStream, FileOutputStream(ours.fileDescriptor), ours)
         pump("slipstream-iap-tx", FileInputStream(ours.fileDescriptor), socket.outputStream, ours)
         handle = Native.startSession(this, pair[1].detachFd(), name, address, codec)
+        if (handle == 0L) {
+            Bluetooth.closeQuietly(socket)
+            try { ours.close() } catch (ignored: IOException) {}
+            throw IOException("Native connection refused; check connection guard")
+        }
     }
 
     private fun pump(name: String, input: InputStream, out: OutputStream, ours: ParcelFileDescriptor) {
