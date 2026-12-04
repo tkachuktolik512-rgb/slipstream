@@ -4,6 +4,7 @@ package io.github.cfraz89.slipstream.aa
 
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
+import io.github.cfraz89.slipstream.ScreenStream
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
 import io.github.cfraz89.slipstream.aa.proto.Control
@@ -34,6 +35,7 @@ class AaSession(
     private val link: AapLink,
     private val decoder: VideoDecoder,
     private val geometry: AaGeometry,
+    private val audio: ScreenStream?,
     private val onEnded: () -> Unit,
 ) {
     companion object {
@@ -50,6 +52,7 @@ class AaSession(
     private var fragmentDiscard = false
     private var mediaPackets = 0L
     private var mediaBytes = 0L
+    private var forwardedPackets = 0L
     private var nonzeroSamples = 0L
     private var invalidPackets = 0L
     private var ackWrites = 0L
@@ -92,6 +95,7 @@ class AaSession(
         running = false
         link.close()
         decoder.stop()
+        audio?.flushMediaAudio()
         mediaSummary("end")
         AaLog.i("Session ended")
         onEnded()
@@ -156,7 +160,7 @@ class AaSession(
 
     @Synchronized
     private fun mediaSummary(reason: String) {
-        AaLog.i("BMW TEST 17A: AA MEDIA $reason packets=$mediaPackets bytes=$mediaBytes frames=${mediaBytes / 4} nonzeroSamples=$nonzeroSamples peakL=$peakLeft peakR=$peakRight invalid=$invalidPackets ackWrites=$ackWrites ackFailures=$ackFailures")
+        AaLog.i("BMW TEST 17A: AA MEDIA $reason packets=$mediaPackets bytes=$mediaBytes frames=${mediaBytes / 4} nonzeroSamples=$nonzeroSamples peakL=$peakLeft peakR=$peakRight invalid=$invalidPackets forwarded=$forwardedPackets ackWrites=$ackWrites ackFailures=$ackFailures")
     }
 
     @Synchronized
@@ -186,6 +190,7 @@ class AaSession(
             }
             mediaPackets++
             mediaBytes += size.toLong()
+            if (audio?.pushMediaAudio(bytes, offset, size) == true) forwardedPackets++
         }
         fun report() {
             val now = SystemClock.elapsedRealtime()
@@ -327,6 +332,7 @@ class AaSession(
                 if (message.channel == Channel.AUDIO1) synchronized(this) {
                     fragment = null
                     fragmentDiscard = false
+                    audio?.flushMediaAudio()
                     mediaActive = start.configurationIndex == 0
                     AaLog.i("BMW TEST 17A: AA MEDIA start session=${start.sessionId} config=${start.configurationIndex} active=$mediaActive")
                 }
@@ -336,6 +342,7 @@ class AaSession(
                     mediaActive = false
                     fragment = null
                     fragmentDiscard = false
+                    audio?.flushMediaAudio()
                     mediaSummary("stop")
                 }
             }
@@ -406,7 +413,7 @@ class AaSession(
                     .setAudioConfig(pcm16k),
             ).build(),
         )
-        AaLog.i("BMW TEST 17A: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; diagnostic sink only")
+        AaLog.i("BMW TEST 17B: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; gated bridge")
         val info = Common.HeadUnitInfo.newBuilder()
             .setMake("Slipstream").setModel("Slipstream").setYear("2026").setVehicleId("slipstream")
             .setHeadUnitMake("Slipstream").setHeadUnitModel("Slipstream")
