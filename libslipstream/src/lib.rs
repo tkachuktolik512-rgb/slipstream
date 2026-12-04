@@ -16,3 +16,8 @@ mod bmw_media_lab;
 
 #[cfg(test)]
 mod bmw_rtsp_lab;
+
+#[cfg(test)]
+mod media_audio;
+#[cfg(test)]
+mod bmw_audio_lab;
