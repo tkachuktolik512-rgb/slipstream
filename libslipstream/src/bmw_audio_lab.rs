@@ -11,7 +11,7 @@ use catplay_carplay::{
 };
 use std::{net::{UdpSocket,Ipv4Addr},num::NonZeroUsize,time::Duration};
 
-fn pcm(tick: usize) -> Vec<u8> {
+pub(crate) fn pcm(tick: usize) -> Vec<u8> {
     let mut bytes=Vec::with_capacity(1920);
     for i in tick*480..(tick+1)*480 {
         let t=i as f64/48000.0;
@@ -25,7 +25,7 @@ fn pcm(tick: usize) -> Vec<u8> {
 
 // ADTS is used only for the independent file decoder. It is not sent as
 // part of the CarPlay RTP packet. AAC-LC profile, 44.1kHz, 2 channels.
-fn adts(out: &mut Vec<u8>, au: &[u8]) {
+pub(crate) fn adts(out: &mut Vec<u8>, au: &[u8]) {
     let n=au.len()+7;
     assert!(n<8192 && n>7);
     out.extend_from_slice(&[0xff,0xf1,0x50,0x80|((n>>11) as u8),
