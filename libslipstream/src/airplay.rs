@@ -83,9 +83,15 @@ pub struct AirPlayConnection {
     /// Whether an iPhone would send this accessory HEVC - see [`expects_hevc`].
     pub hevc_expected: bool,
     tunnel_peer: Option<crate::iap2_tunnel::TunnelPeer>,
+    now_playing: Option<crate::now_playing::Feed>,
 }
 
 impl AirPlayConnection {
+    pub fn with_now_playing(mut self, feed: crate::now_playing::Feed) -> Self {
+        self.now_playing = Some(feed);
+        self
+    }
+
     /// Associate this WiFi session with the public certificate seen over Bluetooth.
     pub fn with_tunnel_peer(mut self, name: String, certificate: Vec<u8>) -> Self {
         self.tunnel_peer = Some(crate::iap2_tunnel::TunnelPeer { name, certificate });
@@ -206,6 +212,7 @@ pub async fn connect_airplay(
         view,
         hevc_expected,
         tunnel_peer: None,
+        now_playing: None,
     })
 }
 
@@ -355,6 +362,7 @@ pub async fn run_video_stream(
         view,
         hevc_expected: _,
         tunnel_peer,
+        now_playing,
     } = conn;
 
     let legacy_bmw = tx.info_cached().manufacturer.eq_ignore_ascii_case("BMW")
@@ -389,11 +397,15 @@ pub async fn run_video_stream(
     let tunnel_used = tunnel.when_used();
     let tunnel_ready = CancellationToken::new();
     let tunnel_ready_tx = tunnel_ready.clone();
+    let mode_ack = CancellationToken::new();
+    let metadata_allowed = CancellationToken::new();
+    let metadata_gate = metadata_allowed.clone();
+    let now_playing = if legacy_bmw { now_playing } else { None };
     let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
-            Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx).await,
+            Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx, now_playing, metadata_gate).await,
             Err(e) => tracing::warn!(?e, "iAP2 tunnel session did not come up"),
         }
     }));
@@ -413,7 +425,6 @@ pub async fn run_video_stream(
     // initial messages have been queued. Never overwrite the accessory's
     // resource constraints or assert a fictitious controller-owned screen.
     let mode_observer = mode_state_rx.clone();
-    let mode_ack = CancellationToken::new();
     let mode_ack_worker = mode_ack.clone();
     let tunnel_observer = tunnel_ready.clone();
     let mode_tx = tx.clone();
@@ -614,6 +625,11 @@ pub async fn run_video_stream(
                 stream_started.elapsed() >= Duration::from_secs(2) {
                 audio_ready.cancel();
                 tracing::info!("BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released");
+            }
+            if legacy_bmw && !metadata_allowed.is_cancelled() && mode_ack.is_cancelled() &&
+                tunnel_observer.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(20) {
+                metadata_allowed.cancel();
+                tracing::info!("BMW TEST 13B: metadata gate open after stable video and mode acknowledgment");
             }
             sent_keyframe = true;
             requested_keyframe = false;
