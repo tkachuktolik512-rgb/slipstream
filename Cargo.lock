@@ -2736,6 +2736,7 @@ dependencies = [
  "deku",
  "eyre",
  "iap2-proto",
+ "openssl",
  "quick-xml",
  "serde",
  "tap",
