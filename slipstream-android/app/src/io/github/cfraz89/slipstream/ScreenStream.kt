@@ -213,6 +213,11 @@ class ScreenStream(
         Handler(thread.looper).post { reopen?.invoke() }
     }
 
+    fun pushMediaAudio(pcm: ByteArray, offset: Int, size: Int): Boolean =
+        Native.pushMediaAudio(session, pcm, offset, size)
+
+    fun flushMediaAudio() = Native.flushMediaAudio(session)
+
     /** [Relay.newInputSurface], while streaming. */
     fun newInputSurface(): Surface? = relay?.newInputSurface()
 
