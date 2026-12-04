@@ -3,6 +3,8 @@
 package io.github.cfraz89.slipstream.aa
 
 import android.os.SystemClock
+import io.github.cfraz89.slipstream.ScreenStream
+import java.io.ByteArrayOutputStream
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
 import io.github.cfraz89.slipstream.aa.proto.Control
@@ -27,12 +29,13 @@ class AaGeometry(
 /**
  * One Android Auto connection, with Slipstream as the head unit: answers its control messages,
  * offers video, touch, keys, sensors and the audio and microphone it won't start without, and
- * hands the video to [decoder]. Audio isn't played: it stays on the phone.
+ * hands video to [decoder], with optional negotiated stereo media forwarding.
  */
 class AaSession(
     private val link: AapLink,
     private val decoder: VideoDecoder,
     private val geometry: AaGeometry,
+    private val audio: ScreenStream?,
     private val onEnded: () -> Unit,
 ) {
     companion object {
@@ -42,6 +45,12 @@ class AaSession(
     }
 
     private val sessionIds = SparseIntArray()
+    private var mediaOffered = false
+    private var mediaActive = false
+    private var mediaFragment: ByteArrayOutputStream? = null
+    private var discardMediaFragment = false
+    private var mediaPackets = 0L
+    private var mediaDrops = 0L
     @Volatile private var running = false
     /** Down pointers in the order they went down, with their last position. */
     private val pointers = LinkedHashMap<Int, Pair<Int, Int>>()
@@ -77,6 +86,8 @@ class AaSession(
         running = false
         link.close()
         decoder.stop()
+        audio?.flushMediaAudio()
+        AaLog.i("BMW TEST 11: AA media packets=$mediaPackets drops=$mediaDrops")
         AaLog.i("Session ended")
         onEnded()
     }
@@ -102,7 +113,8 @@ class AaSession(
             }
             return
         }
-        // Acked so its window never fills, and dropped.
+        if (message.channel == Channel.AUDIO1 && mediaOffered && handleMediaPcm(message)) return
+        // Unforwarded audio: ack so its window never fills.
         if (Channel.isAudio(message.channel) && (type == 0 || type == 1)) {
             send(mediaAck(message.channel, sessionIds.get(message.channel)))
             return
@@ -136,6 +148,63 @@ class AaSession(
         }
     }
 
+    // AA MEDIA_DATA: 2-byte type, 8-byte timestamp, then little-endian PCM.
+    // Fragment continuations contain raw bytes, not a second media header.
+    private fun handleMediaPcm(message: AapMessage): Boolean {
+        val flags = message.flags.toInt() and 0xff
+        val maxPcm = 38400
+        fun forward(bytes: ByteArray, offset: Int) {
+            val size = bytes.size - offset
+            if (mediaActive && size in 4..maxPcm && size % 4 == 0 &&
+                audio?.pushMediaAudio(bytes, offset, size) == true) {
+                mediaPackets++
+                if (mediaPackets == 1L) AaLog.i("BMW TEST 11: AA media PCM flowing")
+            } else {
+                mediaDrops++
+            }
+        }
+        fun ack() = send(mediaAck(message.channel, sessionIds.get(message.channel)))
+        if (flags == 11 && message.type in 0..1) {
+            mediaFragment = null
+            discardMediaFragment = false
+            if (message.type == 0 && message.size >= message.dataOffset + 8) {
+                forward(message.data, message.dataOffset + 8)
+            }
+            ack()
+            return true
+        }
+        if (flags == 9 && message.type in 0..1) {
+            mediaFragment = null
+            discardMediaFragment = true
+            val offset = message.dataOffset + 8
+            if (message.type == 0 && message.size >= offset && message.size - offset <= maxPcm) {
+                mediaFragment = ByteArrayOutputStream().apply {
+                    write(message.data, offset, message.size - offset)
+                }
+                discardMediaFragment = false
+            }
+            return true
+        }
+        if ((flags == 8 || flags == 10) && (mediaFragment != null || discardMediaFragment)) {
+            mediaFragment?.let { buf ->
+                if (buf.size() + message.size <= maxPcm) buf.write(message.data, 0, message.size)
+                else {
+                    mediaFragment = null
+                    discardMediaFragment = true
+                }
+            }
+            if (flags == 10) {
+                val complete = mediaFragment
+                if (complete != null) forward(complete.toByteArray(), 0) else mediaDrops++
+                mediaFragment = null
+                discardMediaFragment = false
+                ack()
+            }
+            return true
+        }
+        return false
+    }
+
     private fun control(message: AapMessage) {
         when (message.type) {
             Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_REQUEST_VALUE -> {
@@ -167,7 +236,7 @@ class AaSession(
             }
             Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE -> end()
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
-                // Always granted: the phone plays it, but must believe the head unit has focus.
+                // Preserve existing focus negotiation. Media channel is offered only after BMW SETUP.
                 val request = message.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
                 val state = when (request.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN ->
@@ -219,6 +288,19 @@ class AaSession(
             Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
                 val start = message.parse(Media.Start.newBuilder()).build()
                 sessionIds.put(message.channel, start.sessionId)
+                if (message.channel == Channel.AUDIO1 && mediaOffered) {
+                    audio?.flushMediaAudio()
+                    mediaActive = start.configurationIndex == 0
+                    AaLog.i("BMW TEST 11: AA media start config=${start.configurationIndex}, active=$mediaActive")
+                }
+            }
+            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
+                if (message.channel == Channel.AUDIO1) {
+                    mediaActive = false
+                    mediaFragment = null
+                    discardMediaFragment = false
+                    audio?.flushMediaAudio()
+                }
             }
             Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
                 val request = message.parse(Media.VideoFocusRequestNotification.newBuilder()).build()
@@ -238,7 +320,9 @@ class AaSession(
     private fun discovery(): AapMessage {
         val pcm16k = Media.AudioConfiguration.newBuilder()
             .setSampleRate(16000).setNumberOfBits(16).setNumberOfChannels(1).build()
-        val services = listOf(
+        mediaOffered = audio?.awaitMediaAudio() == true
+        AaLog.i("BMW TEST 11: offer AA stereo media=$mediaOffered")
+        val services = mutableListOf(
             Control.Service.newBuilder().setId(Channel.SENSOR).setSensorSourceService(
                 Control.Service.SensorSourceService.newBuilder()
                     .addSensors(Control.Service.SensorSourceService.Sensor.newBuilder().setType(Sensors.SensorType.DRIVING_STATUS))
@@ -280,6 +364,15 @@ class AaSession(
                     .setAudioConfig(pcm16k),
             ).build(),
         )
+        if (mediaOffered) {
+            services.add(Control.Service.newBuilder().setId(Channel.AUDIO1).setMediaSinkService(
+                Control.Service.MediaSinkService.newBuilder()
+                    .setAvailableType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                    .setAudioType(Media.AudioStreamType.MEDIA)
+                    .addAudioConfigs(Media.AudioConfiguration.newBuilder()
+                        .setSampleRate(48000).setNumberOfBits(16).setNumberOfChannels(2)),
+            ).build())
+        }
         val info = Common.HeadUnitInfo.newBuilder()
             .setMake("Slipstream").setModel("Slipstream").setYear("2026").setVehicleId("slipstream")
             .setHeadUnitMake("Slipstream").setHeadUnitModel("Slipstream")
