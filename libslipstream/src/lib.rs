@@ -13,4 +13,10 @@ pub mod uuid;
 pub mod now_playing;
 
 pub mod media_audio;
-mod bmw_media_output;
+pub mod bmw_media_output;
+#[cfg(test)]
+mod bmw_audio_lab;
+#[cfg(test)]
+mod bmw_resource_lab;
+#[cfg(test)]
+mod bmw_proxy_lab;
