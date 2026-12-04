@@ -82,6 +82,15 @@ pub struct AirPlayConnection {
     pub view: Option<VideoView>,
     /// Whether an iPhone would send this accessory HEVC - see [`expects_hevc`].
     pub hevc_expected: bool,
+    tunnel_peer: Option<crate::iap2_tunnel::TunnelPeer>,
+}
+
+impl AirPlayConnection {
+    /// Associate this WiFi session with the public certificate seen over Bluetooth.
+    pub fn with_tunnel_peer(mut self, name: String, certificate: Vec<u8>) -> Self {
+        self.tunnel_peer = Some(crate::iap2_tunnel::TunnelPeer { name, certificate });
+        self
+    }
 }
 
 /// HomeKit pairings for the whole process, so an accessory that has met us before can take
@@ -196,6 +205,7 @@ pub async fn connect_airplay(
         max_fps,
         view,
         hevc_expected,
+        tunnel_peer: None,
     })
 }
 
@@ -344,6 +354,7 @@ pub async fn run_video_stream(
         max_fps,
         view,
         hevc_expected: _,
+        tunnel_peer,
     } = conn;
 
     let legacy_bmw = tx.info_cached().manufacturer.eq_ignore_ascii_case("BMW")
@@ -359,13 +370,15 @@ pub async fn run_video_stream(
     // Claim the main screen BEFORE setting up the screen stream: without that ordering the head
     // unit does not consider us the screen owner, and tears the session down once video arrives.
     let mut modes = ResourceController::from_change_modes(&tx.info_cached().modes);
+    let screen_before = modes.screen;
     if modes.screen.entity() != EntityEnum::Controller {
-        modes.screen.take_by_controller(&Resource::take(
+        let granted = modes.screen.take_by_controller(&Resource::take(
             ResourceID::MainScreen,
             ResourceTransferPriority::UserInitiated,
             ResourceConstraint::Anytime,
             ResourceConstraint::Anytime,
         ));
+        tracing::info!(?screen_before, after=?modes.screen, granted, "BMW TEST 10: initial screen resource negotiation");
     }
     // TEST 09C: retain the accessory's main audio resource. The only diagnostic
     // audio stream allowed is AltAudio; do not claim the main audio resource.
@@ -374,9 +387,13 @@ pub async fn run_video_stream(
 
     let (tunnel_stream, tunnel) = crate::iap2_tunnel::open(tx.clone());
     let tunnel_used = tunnel.when_used();
+    let tunnel_ready = CancellationToken::new();
+    let tunnel_ready_tx = tunnel_ready.clone();
+    let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
+    let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
-            Ok(iap2) => crate::iap2_tunnel::run(iap2).await,
+            Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx).await,
             Err(e) => tracing::warn!(?e, "iAP2 tunnel session did not come up"),
         }
     }));
@@ -389,7 +406,24 @@ pub async fn run_video_stream(
         keyframe_tx.clone(),
         tunnel,
         handover,
+        mode_state_tx,
     )));
+
+    // Reassert the latest negotiated state once, after the control session's
+    // initial messages have been queued. Never overwrite the accessory's
+    // resource constraints or assert a fictitious controller-owned screen.
+    let mode_tx = tx.clone();
+    let _reassert_guard = abort_on_drop(tokio::spawn(async move {
+        tunnel_ready.cancelled().await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let state = *mode_state_rx.borrow();
+        tracing::info!(?state, "BMW TEST 10: reasserting negotiated modes after tunnel proof");
+        match tokio::time::timeout(Duration::from_secs(2), mode_tx.assert_modes(state)).await {
+            Ok(Ok(())) => tracing::info!("BMW TEST 10: mode reassertion accepted"),
+            Ok(Err(err)) => tracing::warn!(?err, "BMW TEST 10: mode reassertion rejected"),
+            Err(_) => tracing::warn!("BMW TEST 10: mode reassertion timed out"),
+        }
+    }));
 
     // Handle events before sending the initial mode assertion, in case the
     // accessory opens iAP2 or requests a mode change during this exchange.
@@ -430,7 +464,7 @@ pub async fn run_video_stream(
 
     let record_started = std::time::Instant::now();
     tx.record().await?;
-    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 09C)");
+    tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 10)");
     let stream_started = std::time::Instant::now();
 
     let mut sent_keyframe = false;
@@ -659,6 +693,7 @@ async fn handle_accessory_commands(
     keyframe_tx: mpsc::Sender<()>,
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
+    mode_state_tx: tokio::sync::watch::Sender<catplay_carplay::modes::AirPlayModeState>,
 ) {
     let mut touching = [false; 2];
     let mut voice_down = false;
@@ -683,7 +718,11 @@ async fn handle_accessory_commands(
         tracing::info!("BMW TEST 01: accessory command: {:?}", cmd.command().get_type());
         match cmd.command() {
             Command::ChangeModes(change) => {
+                let before = modes.serialize_to_state();
                 let resp = modes.process_request_to_response(change);
+                let after = modes.serialize_to_state();
+                tracing::info!(?before, ?change, ?after, ?resp, "BMW TEST 10: ChangeModes transaction");
+                mode_state_tx.send_replace(after);
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     cmd.respond_err();
                 }
