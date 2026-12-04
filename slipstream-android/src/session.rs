@@ -64,6 +64,7 @@ pub struct SessionCtl {
     wifi: Mutex<Option<oneshot::Sender<Result<JoinedWifi, String>>>>,
     video: Mutex<Option<FrameSink>>,
     pub cancel: CancellationToken,
+    pub now_playing: libslipstream::now_playing::Feed,
 }
 
 impl SessionCtl {
@@ -277,6 +278,7 @@ pub async fn run(
             conn
         }
     };
+    let conn = conn.with_now_playing(ctl.now_playing.clone());
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {
