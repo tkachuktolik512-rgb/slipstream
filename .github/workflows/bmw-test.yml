@@ -1,45 +1,24 @@
-name: BMW TEST 08 - AAC audio compatibility
+name: BMW TEST 09 - Offline audio validation only
 on:
   push:
-    branches: [bmw-test-08]
+    branches: [bmw-test-09]
   workflow_dispatch:
 permissions:
   contents: read
 jobs:
-  build:
+  offline-audio:
     runs-on: ubuntu-latest
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@v7
-      - name: Check project
-        run: python3 slipstream-android/check-builds.py
-      - name: Free disk space
-        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
       - name: Build upstream toolchain
         run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
-      - name: Assemble test APK
+      - name: Validate AAC, audio gate, and RTP offline
         run: |
           mkdir -p "$HOME/.gradle" "$HOME/.cargo"
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
-            -v "$PWD:/src" -w /src/slipstream-android \
-            -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
+            -v "$PWD:/src" -w /src \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
-            slipstream-android-build bash -ec 'cd /src; cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib bmw_test_aac_codec -- --nocapture; cd slipstream-android; gradle --no-daemon :slipstream:assembleRelease'
-      - name: Confirm native diagnostics in packaged APK
-        run: |
-          set -euo pipefail
-          unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
-          for marker in "BMW TEST 03 UDP ping sent" "BMW TEST 03 RTSP feedback request" "BMW TEST 03 timing reply sent" "BMW TEST 04 legacy screen keepalive queued" "BMW TEST 05 writing AVCC config" "BMW TEST 05 iAP2 tunnel -> accessory" "BMW TEST 06: iAP2 tunnel keepalive enabled" "BMW TEST 08: audio SETUP" "BMW TEST 08: main audio ownership" "BMW TEST 08 AAC encoder" "BMW TEST 07: initial modes accepted" "BMW TEST 07: iAP2 RTSP response OK" "BMW TEST 07 screen keepalive stats advertised" "BMW TEST 07 RTP audio packets sent"; do
-            grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
-          done
-          echo "Native BMW TEST 08 diagnostics verified in APK"
-      - name: Verify APK signature
-        run: |
-          docker run --rm -v "$PWD:/src" -w /src slipstream-android-build \
-            /opt/android-sdk/build-tools/36.0.0/apksigner verify --print-certs \
-            target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-      - uses: actions/upload-artifact@v7
-        with:
-          name: Slipstream-BMW-TEST08
-          path: target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-          if-no-files-found: error
+            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib bmw_test -- --nocapture'
+      - name: Offline validation policy
+        run: echo "Laboratory tests only. No APK assembled or uploaded. No vehicle connection attempted."
