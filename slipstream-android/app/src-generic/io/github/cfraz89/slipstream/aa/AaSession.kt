@@ -3,6 +3,7 @@
 package io.github.cfraz89.slipstream.aa
 
 import android.os.SystemClock
+import java.io.ByteArrayOutputStream
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
 import io.github.cfraz89.slipstream.aa.proto.Control
@@ -27,7 +28,7 @@ class AaGeometry(
 /**
  * One Android Auto connection, with Slipstream as the head unit: answers its control messages,
  * offers video, touch, keys, sensors and the audio and microphone it won't start without, and
- * hands the video to [decoder]. Audio isn't played: it stays on the phone.
+ * hands the video to [decoder]. TEST17A observes stereo media locally; no audio is forwarded to BMW.
  */
 class AaSession(
     private val link: AapLink,
@@ -42,6 +43,20 @@ class AaSession(
     }
 
     private val sessionIds = SparseIntArray()
+    // TEST17A: bounded, ephemeral PCM diagnostics. No audio files, no playback
+    // loopback and no new CarPlay audio SETUP. Counts reflect received data.
+    private var mediaActive = false
+    private var fragment: ByteArrayOutputStream? = null
+    private var fragmentDiscard = false
+    private var mediaPackets = 0L
+    private var mediaBytes = 0L
+    private var nonzeroSamples = 0L
+    private var invalidPackets = 0L
+    private var ackWrites = 0L
+    private var ackFailures = 0L
+    private var peakLeft = 0
+    private var peakRight = 0
+    private var lastMediaLog = 0L
     @Volatile private var running = false
     /** Down pointers in the order they went down, with their last position. */
     private val pointers = LinkedHashMap<Int, Pair<Int, Int>>()
@@ -77,6 +92,7 @@ class AaSession(
         running = false
         link.close()
         decoder.stop()
+        mediaSummary("end")
         AaLog.i("Session ended")
         onEnded()
     }
@@ -102,7 +118,8 @@ class AaSession(
             }
             return
         }
-        // Acked so its window never fills, and dropped.
+        if (message.channel == Channel.AUDIO1 && observeMedia(message)) return
+        // Other audio channels retain their existing handling.
         if (Channel.isAudio(message.channel) && (type == 0 || type == 1)) {
             send(mediaAck(message.channel, sessionIds.get(message.channel)))
             return
@@ -114,6 +131,7 @@ class AaSession(
                     Control.ChannelOpenResponse.newBuilder().setStatus(Common.MessageStatus.STATUS_SUCCESS).build(),
                 ),
             )
+            if (message.channel == Channel.AUDIO1) AaLog.i("BMW TEST 17A: AA MEDIA channel opened")
             if (message.channel == Channel.SENSOR) {
                 send(drivingStatus(Sensors.SensorBatch.DrivingStatusData.Status.UNRESTRICTED))
             }
@@ -134,6 +152,91 @@ class AaSession(
                 media(message)
             }
         }
+    }
+
+    @Synchronized
+    private fun mediaSummary(reason: String) {
+        AaLog.i("BMW TEST 17A: AA MEDIA $reason packets=$mediaPackets bytes=$mediaBytes frames=${mediaBytes / 4} nonzeroSamples=$nonzeroSamples peakL=$peakLeft peakR=$peakRight invalid=$invalidPackets ackWrites=$ackWrites ackFailures=$ackFailures")
+    }
+
+    @Synchronized
+    private fun observeMedia(message: AapMessage): Boolean {
+        val flags = message.flags.toInt() and 0xff
+        val maxPcm = 38400 // 200 ms at 48 kHz/16-bit/stereo
+        fun ack() {
+            if (running && link.sendEncrypted(mediaAck(message.channel, sessionIds.get(message.channel)))) ackWrites++
+            else ackFailures++
+        }
+        fun count(bytes: ByteArray, offset: Int, size: Int) {
+            if (!mediaActive || offset < 0 || size !in 4..maxPcm || size % 4 != 0 ||
+                offset > bytes.size - size) {
+                invalidPackets++
+                return
+            }
+            // Only aggregate measurements are retained; never log PCM or song content.
+            var i = offset
+            while (i < offset + size) {
+                val l = ((bytes[i].toInt() and 255) or (bytes[i+1].toInt() shl 8)).toShort().toInt()
+                val r = ((bytes[i+2].toInt() and 255) or (bytes[i+3].toInt() shl 8)).toShort().toInt()
+                if (l != 0) nonzeroSamples++
+                if (r != 0) nonzeroSamples++
+                peakLeft = maxOf(peakLeft, kotlin.math.abs(l))
+                peakRight = maxOf(peakRight, kotlin.math.abs(r))
+                i += 4
+            }
+            mediaPackets++
+            mediaBytes += size.toLong()
+        }
+        fun report() {
+            val now = SystemClock.elapsedRealtime()
+            if (lastMediaLog == 0L || now-lastMediaLog >= 2000L) {
+                lastMediaLog = now
+                mediaSummary("received")
+            }
+        }
+        if (flags == 11 && message.type in 0..1) {
+            if (fragment != null || fragmentDiscard) invalidPackets++
+            fragment = null
+            fragmentDiscard = false
+            if (message.type == 0) {
+                val offset = message.dataOffset + 8
+                count(message.data, offset, message.size-offset)
+            } else {
+                AaLog.i("BMW TEST 17A: AA MEDIA codec config received bytes=${message.size-message.dataOffset}")
+            }
+            ack()
+            report()
+            return true
+        }
+        if (flags == 9 && message.type in 0..1) {
+            if (fragment != null || fragmentDiscard) invalidPackets++
+            fragment = null
+            fragmentDiscard = true
+            val offset = message.dataOffset + if (message.type == 0) 8 else 0
+            if (message.type == 0 && mediaActive && message.size >= offset && message.size-offset <= maxPcm) {
+                fragment = ByteArrayOutputStream().apply { write(message.data, offset, message.size-offset) }
+                fragmentDiscard = false
+            }
+            return true
+        }
+        if (flags == 8 || flags == 10) {
+            val buf = fragment
+            if (buf != null && message.size <= maxPcm-buf.size()) buf.write(message.data,0,message.size)
+            else {
+                fragment = null
+                fragmentDiscard = true
+            }
+            if (flags == 10) {
+                val complete = fragment?.toByteArray()
+                if (complete != null) count(complete,0,complete.size) else invalidPackets++
+                fragment = null
+                fragmentDiscard = false
+                ack()
+                report()
+            }
+            return true
+        }
+        return false
     }
 
     private fun control(message: AapMessage) {
@@ -167,9 +270,9 @@ class AaSession(
             }
             Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE -> end()
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
-                // Always granted: the phone plays it, but must believe the head unit has focus.
+                // Preserve existing focus policy; log requests separately from actual received PCM.
                 val request = message.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
-                android.util.Log.i("slipstream", "BMW TEST 12D: AA audio focus request=${request.request}; media remains on phone route")
+                android.util.Log.i("slipstream", "BMW TEST 17A: AA audio focus request=${request.request}")
                 val state = when (request.request) {
                     Control.AudioFocusRequestNotification.AudioFocusRequestType.GAIN ->
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN
@@ -204,6 +307,7 @@ class AaSession(
     private fun media(message: AapMessage) {
         when (message.type) {
             Media.MsgType.MEDIA_MESSAGE_SETUP_VALUE -> {
+                if (message.channel == Channel.AUDIO1) AaLog.i("BMW TEST 17A: AA MEDIA setup request")
                 send(
                     AapMessage(
                         message.channel, Media.MsgType.MEDIA_MESSAGE_CONFIG_VALUE,
@@ -220,6 +324,20 @@ class AaSession(
             Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
                 val start = message.parse(Media.Start.newBuilder()).build()
                 sessionIds.put(message.channel, start.sessionId)
+                if (message.channel == Channel.AUDIO1) synchronized(this) {
+                    fragment = null
+                    fragmentDiscard = false
+                    mediaActive = start.configurationIndex == 0
+                    AaLog.i("BMW TEST 17A: AA MEDIA start session=${start.sessionId} config=${start.configurationIndex} active=$mediaActive")
+                }
+            }
+            Media.MsgType.MEDIA_MESSAGE_STOP_VALUE -> {
+                if (message.channel == Channel.AUDIO1) synchronized(this) {
+                    mediaActive = false
+                    fragment = null
+                    fragmentDiscard = false
+                    mediaSummary("stop")
+                }
             }
             Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
                 val request = message.parse(Media.VideoFocusRequestNotification.newBuilder()).build()
@@ -268,6 +386,13 @@ class AaSession(
                             .setWidth(geometry.frameWidth).setHeight(geometry.frameHeight),
                     ),
             ).build(),
+            Control.Service.newBuilder().setId(Channel.AUDIO1).setMediaSinkService(
+                Control.Service.MediaSinkService.newBuilder()
+                    .setAvailableType(Media.MediaCodecType.MEDIA_CODEC_AUDIO_PCM)
+                    .setAudioType(Media.AudioStreamType.MEDIA)
+                    .addAudioConfigs(Media.AudioConfiguration.newBuilder()
+                        .setSampleRate(48000).setNumberOfBits(16).setNumberOfChannels(2)),
+            ).build(),
             // Android Auto drops a head unit with no audio sink or microphone.
             Control.Service.newBuilder().setId(Channel.AUDIO2).setMediaSinkService(
                 Control.Service.MediaSinkService.newBuilder()
@@ -281,6 +406,7 @@ class AaSession(
                     .setAudioConfig(pcm16k),
             ).build(),
         )
+        AaLog.i("BMW TEST 17A: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; diagnostic sink only")
         val info = Common.HeadUnitInfo.newBuilder()
             .setMake("Slipstream").setModel("Slipstream").setYear("2026").setVehicleId("slipstream")
             .setHeadUnitMake("Slipstream").setHeadUnitModel("Slipstream")
