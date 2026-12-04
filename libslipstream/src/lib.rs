@@ -13,3 +13,6 @@ pub mod uuid;
 // TEST 12 has no path into production or Android APKs.
 #[cfg(test)]
 mod bmw_media_lab;
+
+#[cfg(test)]
+mod bmw_rtsp_lab;
