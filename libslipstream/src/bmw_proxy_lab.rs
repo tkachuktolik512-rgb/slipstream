@@ -1,0 +1,365 @@
+//! TEST16: real CatPlay transmitter, locally permitted resource transfer,
+//! simulated stereo AA PCM -> actual MediaAudio -> AAC RTP -> receiver capture.
+//! No actual Android Auto client, iAP2 peer, or BMW firmware is used here.
+//! The peer is a deliberately simplified localhost RTSP fixture, not BMW.
+//! Compare the existing scheduler against the isolated TEST14 feedback patch.
+use std::{
+    io::{Read,Write,ErrorKind},
+    net::{TcpListener,TcpStream,UdpSocket,Ipv4Addr},
+    sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering}},
+    thread,
+    time::{Duration,Instant},
+};
+use bytes::BytesMut;
+use catplay_carplay::{
+    audio::{AudioRecorder,AudioSinkBox},
+    carplay_tx::{AirPlayTransmitter,AirPlayTransmitterBootstrap,AirPlayTransmitterProxy},
+    msg::{AudioFormat,AudioType,Display,InfoMessageResponse,InitialSetupResponse,Setup,
+        SetupResponse,StreamDescription,StreamDescriptionResponseAudio,StreamDescriptionResponseScreen,StreamType},
+    rtsp_frame::{HttpStatus,RtspResponse,RtspResult},
+    rtsp_transport::{AirPlayTransportCodec,RtspFrame},
+    screen::tx::ScreenTransmitSink,
+    video::{AvccConfig,AvccConfigExtended,EncodedVideoFrame,Pts},
+};
+use catplay_hap::HomekitStorageFile;
+use tokio_util::sync::CancellationToken;
+
+#[derive(Default)]
+struct Observed {
+    stop:AtomicBool,
+    records:AtomicUsize,
+    screen_bytes:AtomicUsize,
+    audio_setups:AtomicUsize,
+    pending_feedback:AtomicUsize,
+    audio_bytes:AtomicUsize,
+    audio_packets:AtomicUsize,
+    received_aac:std::sync::Mutex<Vec<u8>>,
+    mode_commands:AtomicUsize,
+}
+
+struct Peer {
+    address:std::net::SocketAddr,
+    observed:Arc<Observed>,
+    worker:Option<thread::JoinHandle<()>>,
+}
+impl Drop for Peer {
+    fn drop(&mut self) {
+        self.observed.stop.store(true,Ordering::Release);
+        if let Some(worker)=self.worker.take() { let _=worker.join(); }
+    }
+}
+fn tcp()->TcpListener {
+    let l=TcpListener::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+    l.set_nonblocking(true).unwrap(); l
+}
+fn udp()->UdpSocket {
+    let s=UdpSocket::bind((Ipv4Addr::LOCALHOST,0)).unwrap();
+    s.set_nonblocking(true).unwrap(); s
+}
+fn accept(listener:&TcpListener,socket:&mut Option<TcpStream>) {
+    if socket.is_none() {
+        match listener.accept() {
+            Ok((s,_))=>{s.set_nonblocking(true).unwrap(); *socket=Some(s);}
+            Err(e) if e.kind()==ErrorKind::WouldBlock=>{},
+            Err(e)=>panic!("accept: {e}"),
+        }
+    }
+}
+fn respond(s:&mut TcpStream,codec:&mut AirPlayTransportCodec,resp:RtspResponse) {
+    let mut bytes=BytesMut::new();
+    codec.encode(vec![RtspFrame::Response(resp)],&mut bytes).unwrap();
+    // Loopback responses are small; bounded blocking write avoids partial
+    // writes on a nonblocking socket.
+    s.set_nonblocking(false).unwrap();
+    s.set_write_timeout(Some(Duration::from_secs(1))).unwrap();
+    s.write_all(&bytes).unwrap();
+    s.set_nonblocking(true).unwrap();
+}
+fn spawn_peer(reject:bool, reject_record:bool)->Peer {
+    let control=tcp(); let screen=tcp(); let events=tcp();
+    let data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
+    let address=control.local_addr().unwrap();
+    let observed=Arc::new(Observed::default());
+    let stats=observed.clone();
+    let worker=thread::spawn(move || {
+        let started=Instant::now();
+        let mut cs=None; let mut ss=None; let mut es=None;
+        let mut codec=AirPlayTransportCodec::new(true);
+        let mut input=BytesMut::new();
+        let mut pending:Option<(Instant,RtspResponse)>=None;
+        let mut buf=[0u8;65536];
+        while !stats.stop.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(25) {
+            accept(&control,&mut cs); accept(&screen,&mut ss); accept(&events,&mut es);
+            if let Some(s)=ss.as_mut() {
+                if let Ok(n)=s.read(&mut buf) {
+                    stats.screen_bytes.fetch_add(n,Ordering::AcqRel);
+                }
+            }
+            if let Ok((n,_))=data.recv_from(&mut buf) {
+                // A recorder must not release any samples before RECORD #2.
+                assert!(!reject && !reject_record && stats.records.load(Ordering::Acquire)==2,"premature RTP");
+                let mut packet=buf[..n].to_vec();
+                use catplay_carplay::rtp::{AsRtpPacket,RtpCipher};
+                let mut cipher=RtpCipher::None;
+                let p=cipher.decode(&mut packet).unwrap();
+                let h=p.header();
+                let index=stats.audio_packets.load(Ordering::Acquire);
+                assert_eq!(h.version,2);
+                assert_eq!(h.payload_type,StreamType::MainHighAudio as u8);
+                assert_eq!(h.sequence_number,index as u16);
+                assert_eq!(h.timestamp,index as u32*1024);
+                if index<86 {
+                    crate::bmw_audio_lab::adts(&mut stats.received_aac.lock().unwrap(),p.payload());
+                }
+                stats.audio_bytes.fetch_add(n,Ordering::AcqRel);
+                stats.audio_packets.fetch_add(1,Ordering::AcqRel);
+            }
+            if let Some(s)=cs.as_mut() {
+                match s.read(&mut buf) {
+                    Ok(0)=>break,
+                    Ok(n)=>input.extend_from_slice(&buf[..n]),
+                    Err(e) if e.kind()==ErrorKind::WouldBlock=>{},
+                    Err(e)=>panic!("control read: {e}"),
+                }
+                while let Some(frames)=codec.decode(&mut input).unwrap() {
+                    for frame in frames {
+                        let RtspFrame::Request(req)=frame else {panic!("expected request")};
+                        let mut response=RtspResponse::new(req.cseq,HttpStatus::Ok);
+                        match (req.method.as_ref(),req.url.as_ref()) {
+                            ("SETUP","/setup")=>{
+                                response.set_plist(InitialSetupResponse{
+                                    event_port:events.local_addr().unwrap().port(),
+                                    keep_alive_port:Some(keepalive.local_addr().unwrap().port()),
+                                    timing_port:timing.local_addr().unwrap().port(),
+                                    streams:None,enabled_features:vec![],
+                                }).unwrap();
+                            }
+                            ("GET","/info")=>{
+                                let info=InfoMessageResponse{
+                                    manufacturer:"TEST14 localhost fixture".into(),
+                                    model:"Synthetic receiver".into(),
+                                    name:"CarPlay".into(),source_version:"280.33.8".into(),
+                                    device_id:"02:00:00:00:00:01".into(),
+                                    displays:vec![Display{uuid:"test14-display".into(),
+                                        width_pixels:32,height_pixels:32,max_fps:Some(30),..Default::default()}],
+                                    ..Default::default()
+                                };
+                                response.set_plist(info).unwrap();
+                            }
+                            ("SETUP","/")=>{
+                                let setup:Setup=req.get_plist().unwrap();
+                                assert_eq!(setup.streams.len(),1);
+                                match &setup.streams[0] {
+                                    StreamDescription::Screen(_)=>{
+                                        assert_eq!(stats.records.load(Ordering::Acquire),0);
+                                        response.set_plist(SetupResponse::new(&[
+                                            StreamDescriptionResponseScreen::new(screen.local_addr().unwrap().port()).into()
+                                        ])).unwrap();
+                                    }
+                                    StreamDescription::Audio(a)=>{
+                                        assert_eq!(stats.records.load(Ordering::Acquire),1);
+                                        assert!(stats.screen_bytes.load(Ordering::Acquire)>128,"no screen transport before audio");
+                                        assert_eq!(a.stream_type,StreamType::MainHighAudio);
+                                        assert_eq!(a.audio_type,AudioType::Media);
+                                        assert_eq!(a.audio_format,AudioFormat::AAC_LC_44100_STEREO);
+                                        assert!(a.control_port.is_some_and(|p|p!=0));
+                                        assert_eq!(stats.audio_setups.fetch_add(1,Ordering::AcqRel),0);
+                                        if reject {
+                                            response=RtspResponse::new(req.cseq,HttpStatus::from_code(500));
+                                        } else {
+                                            response.set_plist(SetupResponse::new(&[
+                                                StreamDescriptionResponseAudio::new(a.stream_type,a.stream_connection_id,
+                                                    data.local_addr().unwrap().port(),audio_control.local_addr().unwrap().port(),false,false).into()
+                                            ])).unwrap();
+                                        }
+                                        pending=Some((Instant::now()+Duration::from_millis(2700),response));
+                                        continue;
+                                    }
+                                    _=>panic!("unsupported stream in fixture"),
+                                }
+                            }
+                            ("RECORD","/")=>{
+                                let old=stats.records.fetch_add(1,Ordering::AcqRel);
+                                assert!(old<2);
+                                if old==1 {
+                                    assert!(pending.is_none() && !reject);
+                                    if reject_record {response=RtspResponse::new(req.cseq,HttpStatus::from_code(500));}
+                                }
+                            }
+                            ("POST","/feedback")=>{
+                                if pending.is_some() {
+                                    stats.pending_feedback.fetch_add(1,Ordering::AcqRel);
+                                }
+                            }
+                            ("POST","/command")=>{
+                                stats.mode_commands.fetch_add(1,Ordering::AcqRel);
+                            }
+                            ("TEARDOWN",_)=>{},
+                            _=>panic!("unexpected {} {}",req.method.as_ref(),req.url.as_ref()),
+                        }
+                        respond(s,&mut codec,response);
+                    }
+                }
+                if pending.as_ref().is_some_and(|(due,_)|Instant::now()>=*due) {
+                    let (_,response)=pending.take().unwrap();
+                    respond(s,&mut codec,response);
+                }
+            }
+            thread::sleep(Duration::from_millis(5));
+        }
+    });
+    Peer{address,observed,worker:Some(worker)}
+}
+
+/// Local AAC test source: starts at CatPlay's normal callback, but remains
+/// blocked on the second RECORD acknowledgment, not a local setup success.
+struct GatedRecorder {
+    sink:Option<Arc<std::sync::Mutex<AudioSinkBox<i16>>>>,
+    gate:CancellationToken,
+    stop:CancellationToken,
+    task:Option<tokio::task::JoinHandle<()>>,
+    bridge:Arc<crate::media_audio::MediaAudio>,
+}
+impl AudioRecorder for GatedRecorder {
+    type Sample=i16;
+    fn init(&mut self,sink:AudioSinkBox<i16>)->RtspResult<()> {
+        self.sink=Some(Arc::new(std::sync::Mutex::new(sink))); Ok(())
+    }
+    fn start(&mut self) {
+        self.stop(false);
+        let Some(sink)=self.sink.clone() else { return };
+        let gate=self.gate.clone(); let stop=self.stop.clone(); let bridge=self.bridge.clone();
+        self.task=Some(tokio::spawn(async move {
+            tokio::select! { biased; _=stop.cancelled()=>return, _=gate.cancelled()=>{} }
+            // The synthetic 48 kHz source represents PCM already delivered by AA,
+            // not a real AA transport. Do not feed stale PCM before RECORD #2.
+            assert!(bridge.accept());
+            for i in 0..4 { assert!(bridge.push_pcm(&crate::bmw_audio_lab::pcm(i))); }
+            let mut index=4;
+            let mut tick=tokio::time::interval(Duration::from_millis(10));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! { biased; _=stop.cancelled()=>return, _=tick.tick()=>{} }
+                let mut sink=sink.lock().unwrap();
+                assert!(bridge.push_pcm(&crate::bmw_audio_lab::pcm(index)));
+                index+=1;
+                if sink.writable()>=882 {sink.write(&bridge.tick());}
+            }
+        }));
+    }
+    fn stop(&mut self,_drain:bool) { if let Some(t)=self.task.take(){t.abort(); self.bridge.disable();} }
+}
+impl Drop for GatedRecorder {fn drop(&mut self){self.stop(false);}}
+
+async fn wait_until(mut f:impl FnMut()->bool) {
+    tokio::time::timeout(Duration::from_secs(4),async {
+        while !f() {tokio::time::sleep(Duration::from_millis(10)).await;}
+    }).await.expect("loopback event timeout");
+}
+
+async fn exercise(reject:bool,reject_record:bool) {
+    let mut peer=spawn_peer(reject,reject_record);
+    let s=&peer.observed;
+    let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
+        homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
+        controller_features:vec![],remote_homekit_id:None,
+        device_id:"02:00:00:00:00:02".into(),mac_address:"02:00:00:00:00:02".into(),
+        pair_verify_first:false,
+    }).await.unwrap();
+    let mut screen=tx.setup_screen(Duration::from_millis(100)).await.unwrap();
+    tx.record().await.unwrap();
+
+    // Real 32x32 black H264 IDR encoded with libx264 (SPS/PPS/IDR only).
+    let h264=[
+        0,0,0,1,0x67,0x42,0xc0,0x0a,0xdc,0x96,0xc0,0x44,0,0,3,0,4,0,0,3,0,0x0a,0x3c,0x48,0x9e,
+        0,0,0,1,0x68,0xce,0x0f,0xc8,
+        0,0,0,1,0x65,0x88,0x84,0x3a,0x26,0x28,0,9,2,0xc9,0xd7,0x5e,
+    ];
+    let au=crate::access_unit::split_access_unit(&h264,crate::airplay::VideoCodec::H264);
+    let frame=EncodedVideoFrame{
+        pts:Pts(Instant::now()+Duration::from_millis(100)),width:32,height:32,
+        data:BytesMut::from(au.data.as_slice()),nal_offsets:Some(au.nals),is_keyframe:Some(true),
+        config:Some(AvccConfigExtended{
+            hevc:false,avcc:AvccConfig{nal_size_len:4,sps_pps:au.parameter_sets},
+            video_latency:Duration::ZERO,width:32,height:32,respect_timestamps:true,view:None,
+        }),header_buf:BytesMut::new(),chacha_tag_buf:BytesMut::new(),
+    };
+    assert!(screen.push_frame(frame).await.is_ok());
+    wait_until(||s.screen_bytes.load(Ordering::Acquire)>256).await;
+    // Local resource-manager candidate only. Fixture acknowledges the modes;
+    // no actual BMW ownership is implied.
+    use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint,EntityEnum};
+    let current=ResourceController::new(ResourceManager::controller_owned(),
+        ResourceManager::accessory_owned(ResourceConstraint::UserInitiated,ResourceConstraint::Anytime));
+    let modes=crate::bmw_resource_lab::candidate(&current,true,true,true,true).expect("fixture permits transfer");
+    assert_eq!(current.main_audio.entity(),EntityEnum::Accessory);
+    assert_eq!(modes.main_audio.entity(),EntityEnum::Controller);
+    tx.assert_modes(modes.serialize_to_state()).await.unwrap();
+    assert_eq!(s.mode_commands.load(Ordering::Acquire),1);
+
+    let gate=CancellationToken::new(); let stop=CancellationToken::new();
+    let bridge=Arc::new(crate::media_audio::MediaAudio::default());
+    bridge.pending();
+    let recorder=GatedRecorder{sink:None,gate:gate.clone(),stop:stop.clone(),task:None,bridge:bridge.clone()};
+    let setup=tx.setup_audio(Duration::from_millis(100),StreamType::MainHighAudio,
+        AudioFormat::AAC_LC_44100_STEREO,AudioType::Media,None,Box::new(recorder)).await;
+    let count=s.pending_feedback.load(Ordering::Acquire);
+    let expected=std::env::var("BMW14_EXPECT_FEEDBACK").unwrap_or_else(|_|"0".into());
+    println!("TEST14 scheduler: pending feedback={count}, expected={expected}, rejected={reject}, screen_bytes={}",
+        s.screen_bytes.load(Ordering::Acquire));
+    if expected=="1" { assert!(count>=2,"feedback starved during 2700ms SETUP"); }
+    else { assert_eq!(count,0,"baseline scheduler unexpectedly concurrent"); }
+    assert_eq!(s.records.load(Ordering::Acquire),1);
+    assert_eq!(s.audio_bytes.load(Ordering::Acquire),0);
+    if reject {
+        assert!(setup.is_err());
+        stop.cancel();
+        println!("TEST14 rejected SETUP: no second RECORD, no RTP");
+    } else {
+        let audio=setup.unwrap();
+        let record=tx.record().await;
+        if reject_record {
+            assert!(record.is_err());
+            stop.cancel();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
+            println!("TEST16 rejected RECORD2: no RTP received");
+        } else {
+            record.unwrap();
+            gate.cancel();
+            wait_until(||s.audio_packets.load(Ordering::Acquire)>=86).await;
+            stop.cancel();
+            assert_eq!(s.records.load(Ordering::Acquire),2);
+            let captured=s.received_aac.lock().unwrap();
+            assert!(!captured.is_empty());
+            if let Some(path)=std::env::var_os("BMW_TEST16_AAC_FILE") {
+                std::fs::write(path,&*captured).unwrap();
+            }
+            println!("TEST16 receiver captured 86 AAC access units from actual transmitter; {} bytes ADTS",captured.len());
+        }
+        bridge.disable();
+        drop(audio);
+    }
+    drop(screen);
+    assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+    // Stop fixture and propagate any peer-thread assertion before releasing
+    // the proxy. Its Drop owns its background task lifetime.
+    s.stop.store(true,Ordering::Release);
+    peer.worker.take().unwrap().join().unwrap();
+    drop(tx);
+}
+
+#[tokio::test]
+async fn bmw_test16_real_proxy_delayed_setup() {
+    tokio::time::timeout(Duration::from_secs(20),exercise(false,false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bmw_test16_real_proxy_rejected_setup() {
+    tokio::time::timeout(Duration::from_secs(20),exercise(true,false)).await.unwrap();
+}
+
+#[tokio::test]
+async fn bmw_test16_real_proxy_rejected_record2() {
+    tokio::time::timeout(Duration::from_secs(20),exercise(false,true)).await.unwrap();
+}
