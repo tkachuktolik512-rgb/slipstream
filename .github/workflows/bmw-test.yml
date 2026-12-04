@@ -1,7 +1,7 @@
-name: BMW TEST 12 - Offline media sequencing only
+name: BMW TEST 12B - Encrypted RTSP loopback
 on:
   push:
-    branches: [bmw-test-12]
+    branches: [bmw-test-12b]
   workflow_dispatch:
 permissions:
   contents: read
@@ -21,4 +21,4 @@ jobs:
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
             slipstream-android-build bash -ec 'cargo fetch --locked; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib -- --nocapture'
       - name: Offline scope
-        run: echo "TEST 12 uses synthetic events only. No Android APK or vehicle test."
+        run: echo "TEST 12B uses local TCP and synthetic replies only. No Android APK or vehicle test."
