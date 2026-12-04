@@ -15,6 +15,7 @@ catplay_carplay = { git = "https://github.com/cfraz89/catplay.git", branch = "ma
 catplay_hap = { git = "https://github.com/cfraz89/catplay.git", branch = "master", default-features=false, features = ["std"] }
 catplay_util = { git = "https://github.com/cfraz89/catplay.git", branch = "master" }
 deku = "0.20.3"
+openssl = "0.10"
 eyre = "0.6.12"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 iap2-proto = { version = "0.1.0", path = "../iap2-proto" }
