@@ -135,9 +135,32 @@ impl Subscription {
 /// Per-session observed playback. Never reuse an earlier vehicle session's
 /// metadata. Poller refreshes it even if values have not changed.
 #[derive(Clone, Default)]
-pub struct Feed(std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Snapshot)>>>);
+pub struct Feed(
+    std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Snapshot)>>>,
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    std::sync::Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+);
 
 impl Feed {
+    pub fn mark_probe_video(&self) {
+        if let Ok(mut t) = self.2.lock() { *t = Some(std::time::Instant::now()); }
+    }
+
+    pub fn probe_conditions(&self) -> bool {
+        self.2.lock().ok().and_then(|t| *t)
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
+            && self.recent().is_some_and(|s| s.playback == Some(Playback::Playing))
+    }
+
+    pub fn request_probe(&self) -> bool {
+        self.probe_conditions() && self.1.compare_exchange(false,true,
+            std::sync::atomic::Ordering::AcqRel,std::sync::atomic::Ordering::Acquire).is_ok()
+    }
+
+    pub fn probe_requested(&self) -> bool {
+        self.1.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn replace(&self, snapshot: Option<Snapshot>) {
         if let Ok(mut value)=self.0.lock() {
             *value=snapshot.map(|s|(std::time::Instant::now(),s));
