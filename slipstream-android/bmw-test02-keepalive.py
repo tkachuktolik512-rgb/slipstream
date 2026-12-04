@@ -231,3 +231,111 @@ audio_patch("runtime/audio_encoder_dispatch.rs", [
     ("            // AudioCodec::Mpeg4Aac | AudioCodec::Mpeg4AacEld => Dispatch::Aac?),", "            AudioCodec::Mpeg4Aac | AudioCodec::Mpeg4AacEld => Dispatch::Aac(AacEncoder::new(input, output)?),"),
 ])
 print("BMW TEST 08 AAC-LC and AAC-ELD encoder wired into CatPlay")
+
+
+# TEST 09B: passive control-channel decoding. AirPlay uses RTP-shaped
+# control datagrams as well as (potentially) conventional RTCP reports.
+# Do not transmit a guessed sync/report/retransmit response to the vehicle.
+control = base / "rtp/rtcp_session.rs"
+if 'debug!("Unsupported RTCP payload: {data:?}");' not in control.read_text():
+    raise SystemExit("Unexpected RTCP implementation")
+control.write_text(r'''
+use catplay_tokio::{UdpSession, UdpSocketPeer};
+use catplay_util::EventSleeper;
+use log::{debug, info, warn};
+use crate::rtsp_frame::RtspError;
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum BmwControlPacket {
+    AirplayTiming { response: bool, origin: u64, receive: u64, transmit: u64 },
+    AirplaySync { rtp: u32, ntp: u64, next_rtp: u32 },
+    AirplayRetransmit { first: u16, count: u16 },
+    AirplayRetransmitReply { bytes: usize },
+    RtcpSenderReport { ssrc: u32, ntp: u64, rtp: u32, packets: u32, octets: u32 },
+    RtcpReceiverReport { ssrc: u32, reports: u8 },
+    Unknown { packet_type: u8, bytes: usize },
+}
+
+fn u16be(s: &[u8], offset: usize) -> Option<u16> {
+    Some(u16::from_be_bytes(s.get(offset..offset+2)?.try_into().ok()?))
+}
+fn u32be(s: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_be_bytes(s.get(offset..offset+4)?.try_into().ok()?))
+}
+fn u64be(s: &[u8], offset: usize) -> Option<u64> {
+    Some(u64::from_be_bytes(s.get(offset..offset+8)?.try_into().ok()?))
+}
+
+// Recognition only. Unknown or compound packets must not trigger responses.
+// AirPlay layouts refer to the public unofficial specification, not a
+// verified BMW capture. RTCP SR/RR lengths are checked per RFC 3550.
+pub fn bmw_decode_control(data: &[u8]) -> Option<BmwControlPacket> {
+    if data.len() < 4 || data[0] >> 6 != 2 { return None; }
+    match data[1] {
+        0xd2 | 0xd3 if data.len() == 32 && u16be(data, 2)? == 7 =>
+            Some(BmwControlPacket::AirplayTiming {
+                response: data[1] == 0xd3, origin: u64be(data,8)?,
+                receive: u64be(data,16)?, transmit: u64be(data,24)?,
+            }),
+        0xd4 if data.len() == 20 =>
+            Some(BmwControlPacket::AirplaySync {
+                rtp: u32be(data,4)?, ntp: u64be(data,8)?, next_rtp: u32be(data,16)?,
+            }),
+        0xd5 if data.len() == 12 =>
+            Some(BmwControlPacket::AirplayRetransmit {
+                first: u16be(data,8)?, count: u16be(data,10)?,
+            }),
+        0xd6 if data.len() >= 16 =>
+            Some(BmwControlPacket::AirplayRetransmitReply { bytes: data.len() }),
+        200 | 201 => {
+            let len = (usize::from(u16be(data,2)?) + 1) * 4;
+            if len > data.len() || len < 8 { return None; }
+            let reports = data[0] & 31;
+            // Do not assume meaning of padded or profile-specific extra fields.
+            if data[0] & 32 != 0 { return None; }
+            let body = &data[..len];
+            if data[1] == 200 {
+                if len < 28 + usize::from(reports)*24 { return None; }
+                Some(BmwControlPacket::RtcpSenderReport {
+                    ssrc: u32be(body,4)?, ntp: u64be(body,8)?,
+                    rtp: u32be(body,16)?, packets: u32be(body,20)?, octets: u32be(body,24)?,
+                })
+            } else {
+                if len < 8 + usize::from(reports)*24 { return None; }
+                Some(BmwControlPacket::RtcpReceiverReport { ssrc: u32be(body,4)?, reports })
+            }
+        },
+        0xd2..=0xd6 => None,
+        packet_type => Some(BmwControlPacket::Unknown { packet_type, bytes: data.len() }),
+    }
+}
+
+#[derive(Default)]
+pub struct RtcpSession {}
+
+impl UdpSession for RtcpSession {
+    type Error = RtspError;
+    fn on_datagram(&mut self, data: &mut [u8], peer: std::net::SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
+        match bmw_decode_control(data) {
+            Some(BmwControlPacket::Unknown { packet_type, bytes }) =>
+                debug!("BMW TEST 09B unknown audio control: {peer} type={packet_type} bytes={bytes}"),
+            Some(packet) => info!("BMW TEST 09B audio control from {peer}: {packet:?}"),
+            None => warn!("BMW TEST 09B malformed audio control from {peer}: bytes={}", data.len()),
+        }
+        Ok(())
+    }
+}
+impl EventSleeper for RtcpSession {}
+''')
+
+patch("carplay_tx/transmitter_impl.rs", [
+    ("            player.is_some(),\n            false,\n            true,\n", "            player.is_some(),\n            false,\n            false,\n"),
+    ('        info!("Audio setup response received: {resp:?}");',
+     '        if resp.stream_type != stream_type || resp.data_port == 0 || resp.control_port == Some(0) {\n            return Err(RtspError::ProtocolViolationGeneric);\n        }\n        info!("BMW TEST 09B audio setup response: {resp:?}");'),
+])
+patch("rtp/record/rtp_session_tx.rs", [
+    ('        debug!("Detected Eof on RTP Tx socket: {error:?}");',
+     '        if let Some(sink) = self.recorder_sink.as_mut() { sink.stop(false); }\n        self.recorder.take();\n        debug!("Detected Eof on RTP Tx socket: {error:?}");'),
+    ("    fn drop(&mut self) {}", "    fn drop(&mut self) {\n        if let Some(sink) = self.recorder_sink.as_mut() { sink.stop(false); }\n    }"),
+])
+print("BMW TEST 09B passive audio control decoding and guarded audio setup applied")
