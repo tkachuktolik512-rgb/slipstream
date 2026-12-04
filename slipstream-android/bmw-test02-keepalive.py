@@ -339,3 +339,7 @@ patch("rtp/record/rtp_session_tx.rs", [
     ("    fn drop(&mut self) {}", "    fn drop(&mut self) {\n        if let Some(sink) = self.recorder_sink.as_mut() { sink.stop(false); }\n    }"),
 ])
 print("BMW TEST 09B passive audio control decoding and guarded audio setup applied")
+
+patch("carplay_tx/transmitter_proxy.rs", [
+    ("        let mut closed = self.closed.subscribe();\n\n        while closed.changed().await.is_ok() {", "        let mut closed = self.closed.subscribe();\n        if let Some(err) = closed.borrow().clone() {\n            return err;\n        }\n\n        while closed.changed().await.is_ok() {"),
+])
