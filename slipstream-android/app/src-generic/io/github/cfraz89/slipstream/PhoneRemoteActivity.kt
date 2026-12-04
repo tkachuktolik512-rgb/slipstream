@@ -685,14 +685,17 @@ class PhoneRemoteActivity : ComponentActivity() {
             issues.isNotEmpty() -> "Setup needed"
             else -> "Ready to connect"
         }
+        val guardWarning = status.startsWith(SlipstreamService.CHECK)
         Text(
             headline,
-            style = hudText(if (headline.length > 40) 18.sp else 24.sp, FontWeight.SemiBold, onSurface),
+            style = hudText(if (headline.length > 40) 18.sp else 24.sp, FontWeight.SemiBold,
+                if (guardWarning) Color(0xFFFFB74D) else onSurface),
             textAlign = TextAlign.Center,
             modifier = Modifier.shared(shared, STATUS),
         )
         val hint = when {
             wait == Wait.OFF -> "It won't connect to the head unit until it's enabled"
+            guardWarning -> "Automatic reconnection paused. Check the head unit before resetting. Retry only when parked."
             wait == Wait.WAITING && issues.isEmpty() -> "Turn on the head unit and accept CarPlay"
             else -> null
         }
@@ -701,7 +704,7 @@ class PhoneRemoteActivity : ComponentActivity() {
             Text(hint, style = hudCaption().copy(color = onSurfaceVariant), textAlign = TextAlign.Center)
         }
         if (wait == Wait.FAILED) {
-            Pill("Retry") {
+            Pill(if (guardWarning) "Reset / Retry once" else "Retry") {
                 startService(
                     Intent(this@PhoneRemoteActivity, SlipstreamService::class.java)
                         .setAction(SlipstreamService.ACTION_RETRY),
