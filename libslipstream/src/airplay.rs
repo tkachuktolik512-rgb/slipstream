@@ -403,6 +403,11 @@ pub async fn run_video_stream(
     let now_playing = if legacy_bmw { now_playing } else { None };
     let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
+    let probe_feed = now_playing.clone();
+    let probe_actor_feed = probe_feed.clone();
+    let probe_stop = CancellationToken::new();
+    let probe_actor_stop = probe_stop.clone();
+    tracing::info!(?modes.main_audio, "BMW TEST 15: initial MainAudio constraints");
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
             Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx, now_playing, metadata_gate).await,
@@ -419,6 +424,8 @@ pub async fn run_video_stream(
         tunnel,
         handover,
         mode_state_tx,
+        probe_actor_feed,
+        probe_actor_stop,
     )));
 
     // Reassert the latest negotiated state once, after the control session's
@@ -519,6 +526,10 @@ pub async fn run_video_stream(
                     audio_stopped.cancel();
                     return Err(eyre!("BMW TEST 09C: transmitter closed: {err:?}"));
                 }
+                _ = probe_stop.cancelled() => {
+                    audio_stopped.cancel();
+                    return Err(eyre!("BMW TEST 15: bounded resource probe ended; no automatic reconnect"));
+                }
                 next = video_rx.recv() => match next {
                     Some(frame) => frame,
                     None => break,
@@ -597,6 +608,10 @@ pub async fn run_video_stream(
                 audio_stopped.cancel();
                 return Err(eyre!("BMW TEST 09C: transmitter closed during video: {err:?}"));
             }
+            _ = probe_stop.cancelled() => {
+                audio_stopped.cancel();
+                return Err(eyre!("BMW TEST 15: bounded resource probe ended; no automatic reconnect"));
+            }
             result = screen_guard.push_frame(frame) => result,
         };
         if let Err((err, _)) = push_result {
@@ -630,6 +645,10 @@ pub async fn run_video_stream(
                 tunnel_observer.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(20) {
                 metadata_allowed.cancel();
                 tracing::info!("BMW TEST 13B: metadata gate open after stable video and mode acknowledgment");
+            }
+            if metadata_allowed.is_cancelled() && mode_ack.is_cancelled()
+                && tunnel_observer.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(30) {
+                if let Some(feed) = &probe_feed { feed.mark_probe_video(); }
             }
             sent_keyframe = true;
             requested_keyframe = false;
@@ -726,6 +745,22 @@ async fn wait_for_first_keyframe(
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
 /// real iPhone to proxy to, each command just needs acknowledging: ChangeModes gets a mode-state
 /// response, everything else an OK. Touch arrives here too, as `HidSendReport` reports.
+/// TEST15: only normal UserInitiated transfer; do not override the car's constraints.
+fn bmw15_resource_candidate(current: &ResourceController) -> Option<ResourceController> {
+    if current.screen.entity() != EntityEnum::Controller || current.phone_call != EntityEnum::None
+        || current.speech.entity != EntityEnum::None || current.turn_by_turn != EntityEnum::None {
+        return None;
+    }
+    let mut next = *current;
+    if next.main_audio.entity() == EntityEnum::Controller { return Some(next); }
+    if !next.main_audio.can_take(ResourceTransferPriority::UserInitiated) { return None; }
+    if !next.main_audio.take_by_controller(&Resource::take(ResourceID::MainAudio,
+        ResourceTransferPriority::UserInitiated, ResourceConstraint::Anytime, ResourceConstraint::Anytime)) {
+        return None;
+    }
+    Some(next)
+}
+
 async fn handle_accessory_commands(
     tx: AirPlayTransmitterProxyRef,
     mut modes: ResourceController,
@@ -735,6 +770,8 @@ async fn handle_accessory_commands(
     tunnel: crate::iap2_tunnel::Tunnel,
     handover: CancellationToken,
     mode_state_tx: tokio::sync::watch::Sender<catplay_carplay::modes::AirPlayModeState>,
+    probe_feed: Option<crate::now_playing::Feed>,
+    probe_stop: CancellationToken,
 ) {
     let mut touching = [false; 2];
     let mut voice_down = false;
@@ -755,7 +792,80 @@ async fn handle_accessory_commands(
             "Accessory HID device"
         );
     }
-    while let Some(mut cmd) = tx.pop_command().await {
+    let mut attempted = false;
+    let mut pending: Option<std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>> = None;
+    let mut probe_end: Option<std::time::Instant> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        let mut cmd = tokio::select! {
+            response = async { pending.as_mut().expect("pending probe").as_mut().await }, if pending.is_some() => {
+                pending = None;
+                match response {
+                    Ok(resp) => {
+                        tracing::info!(cseq=?resp.cseq, status=?resp.status,
+                            "BMW TEST 15: modesChanged RTSP response (not proof of physical audio routing)");
+                        if resp.status != HttpStatus::Ok {
+                            probe_stop.cancel();
+                            return;
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "BMW TEST 15: modesChanged failed; stop session");
+                        probe_stop.cancel();
+                        return;
+                    }
+                }
+                continue;
+            }
+            _ = tick.tick(), if probe_feed.is_some() => {
+                if let Some(end) = probe_end {
+                    if std::time::Instant::now() >= end || modes.main_audio.entity() != EntityEnum::Controller
+                        || modes.phone_call != EntityEnum::None || modes.speech.entity != EntityEnum::None
+                        || modes.screen.entity() != EntityEnum::Controller
+                        || !probe_feed.as_ref().is_some_and(|f| f.probe_conditions()) {
+                        tracing::info!(?modes, "BMW TEST 15: probe observation ended; disconnect");
+                        probe_stop.cancel();
+                        return;
+                    }
+                }
+                if !attempted && probe_feed.as_ref().is_some_and(|f| f.probe_requested()) {
+                    attempted = true;
+                    if !probe_feed.as_ref().is_some_and(|f| f.probe_conditions()) {
+                        tracing::warn!("BMW TEST 15: probe refused: stale video or playback");
+                        continue;
+                    }
+                    let Some(next) = bmw15_resource_candidate(&modes) else {
+                        tracing::warn!(?modes, "BMW TEST 15: probe refused by local resource policy");
+                        continue;
+                    };
+                    if next == modes {
+                        tracing::info!("BMW TEST 15: MainAudio already controller-owned locally; no command sent");
+                        continue;
+                    }
+                    let state = next.serialize_to_state();
+                    let command = Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
+                    match tx.send_command_noresp(&command, Duration::from_secs(2)) {
+                        Ok(response) => {
+                            // The controller owns arbitration. Keep its local state consistent
+                            // for incoming ChangeModes; a 200 response is transport evidence only.
+                            modes = next;
+                            mode_state_tx.send_replace(state);
+                            pending = Some(Box::pin(response));
+                            probe_end = Some(std::time::Instant::now()+Duration::from_secs(10));
+                            tracing::info!(?state, "BMW TEST 15: modesChanged queued; no MainHighAudio SETUP");
+                        }
+                        Err(err) => {
+                            tracing::warn!(?err, "BMW TEST 15: modesChanged enqueue failed");
+                            probe_stop.cancel();
+                            return;
+                        }
+                    }
+                }
+                continue;
+            }
+            cmd = tx.pop_command() => match cmd { Some(cmd) => cmd, None => break },
+        };
         tracing::info!("BMW TEST 01: accessory command: {:?}", cmd.command().get_type());
         match cmd.command() {
             Command::ChangeModes(change) => {
@@ -936,6 +1046,25 @@ fn abort_on_drop(handle: tokio::task::JoinHandle<()>) -> impl Drop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bmw15_respects_resource_constraints() {
+        use catplay_carplay::modes::ResourceManager;
+        let mut current = ResourceController::new(ResourceManager::controller_owned(),
+            ResourceManager::accessory_owned(ResourceConstraint::UserInitiated, ResourceConstraint::Anytime));
+        let next = bmw15_resource_candidate(&current).unwrap();
+        assert_eq!(current.main_audio.entity(), EntityEnum::Accessory);
+        assert_eq!(next.main_audio.entity(), EntityEnum::Controller);
+        assert_eq!(next.screen, current.screen);
+        current.main_audio = ResourceManager::accessory_owned(ResourceConstraint::Never, ResourceConstraint::Never);
+        assert!(bmw15_resource_candidate(&current).is_none());
+        current.main_audio = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        current.phone_call = EntityEnum::Accessory;
+        assert!(bmw15_resource_candidate(&current).is_none());
+        current.phone_call = EntityEnum::None;
+        current.screen = ResourceManager::accessory_owned(ResourceConstraint::Anytime, ResourceConstraint::Anytime);
+        assert!(bmw15_resource_candidate(&current).is_none());
+    }
 
     #[tokio::test]
     async fn bmw_test09_audio_gate_and_stop() {
