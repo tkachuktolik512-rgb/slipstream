@@ -19,7 +19,6 @@ struct State {
     primed: bool,
     received: u64,
     dropped: u64,
-    last_pcm: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -41,8 +40,6 @@ impl MediaAudio {
     pub fn accept(&self) -> bool {
         if let Ok(mut s) = self.state.lock() {
             if s.status == PENDING {
-                s.frames.clear();
-                s.primed = false;
                 s.status = READY;
                 return true;
             }
@@ -52,14 +49,12 @@ impl MediaAudio {
     pub fn disable(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.status = UNAVAILABLE;
-            s.last_pcm = None;
             s.frames.clear();
             s.primed = false;
         }
     }
     pub fn flush(&self) {
         if let Ok(mut s) = self.state.lock() {
-            s.last_pcm = None;
             s.frames.clear();
             s.primed = false;
         }
@@ -71,9 +66,7 @@ impl MediaAudio {
             return false;
         }
         let Ok(mut s) = self.state.lock() else { return false };
-        if s.status == UNAVAILABLE { return false; }
-        s.last_pcm = Some(std::time::Instant::now());
-        if s.status == PENDING { return true; } // observe only, retain no pre-activation audio
+        if s.status != READY { return false; }
         let incoming = bytes.len()/4;
         let excess = (s.frames.len()+incoming).saturating_sub(MAX_FRAMES);
         s.frames.drain(..excess);
@@ -88,10 +81,6 @@ impl MediaAudio {
             tracing::info!(incoming, "BMW TEST 11: first Android Auto media PCM");
         }
         true
-    }
-    pub fn fresh_pcm(&self) -> bool {
-        self.state.lock().ok().and_then(|s| s.last_pcm)
-            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(2))
     }
     /// Produce exactly 10 ms of output. Prebuffer before beginning; on underrun
     /// return silence and rebuild the buffer. Do not replay old packets.
@@ -152,17 +141,6 @@ mod tests {
             assert!(tick.chunks_exact(2).all(|p|p==[1000,-1000]));
         }
         assert!(bridge.tick().iter().all(|v|*v==0));
-    }
-    #[test]
-    fn bmw17b_pending_pcm_is_observed_not_replayed() {
-        let bridge=MediaAudio::default();
-        bridge.pending();
-        assert!(bridge.push_pcm(&pcm(4800,1000,-1000)));
-        assert!(bridge.fresh_pcm());
-        assert!(bridge.accept());
-        assert!(bridge.tick().iter().all(|&x|x==0));
-        bridge.flush();
-        assert!(!bridge.fresh_pcm());
     }
     #[test]
     fn bmw_test11_bounded_queue_and_stop() {
