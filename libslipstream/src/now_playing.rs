@@ -132,6 +132,26 @@ impl Subscription {
     }
 }
 
+/// Per-session observed playback. Never reuse an earlier vehicle session's
+/// metadata. Poller refreshes it even if values have not changed.
+#[derive(Clone, Default)]
+pub struct Feed(std::sync::Arc<std::sync::Mutex<Option<(std::time::Instant, Snapshot)>>>);
+
+impl Feed {
+    pub fn replace(&self, snapshot: Option<Snapshot>) {
+        if let Ok(mut value)=self.0.lock() {
+            *value=snapshot.map(|s|(std::time::Instant::now(),s));
+        }
+    }
+
+    pub fn recent(&self)->Option<Snapshot> {
+        self.0.lock().ok().and_then(|value| {
+            value.as_ref().filter(|(t,_)|t.elapsed()<=std::time::Duration::from_secs(5))
+                .map(|(_,s)|s.clone())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
