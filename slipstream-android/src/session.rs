@@ -65,6 +65,7 @@ pub struct SessionCtl {
     video: Mutex<Option<FrameSink>>,
     pub cancel: CancellationToken,
     pub now_playing: libslipstream::now_playing::Feed,
+    pub media_output: Arc<libslipstream::bmw_media_output::Output>,
 }
 
 impl SessionCtl {
@@ -278,7 +279,7 @@ pub async fn run(
             conn
         }
     };
-    let conn = conn.with_now_playing(ctl.now_playing.clone());
+    let conn = conn.with_now_playing(ctl.now_playing.clone()).with_media_output(ctl.media_output.clone());
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {
