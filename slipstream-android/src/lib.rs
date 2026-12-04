@@ -8,7 +8,7 @@ pub mod session;
 
 use std::collections::HashMap;
 use std::os::fd::FromRawFd;
-use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use jni::objects::{GlobalRef, JByteBuffer, JClass, JObject, JString, JValue};
@@ -191,11 +191,17 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_startSession(
     codec: jint,
 ) -> jlong {
     static NEXT: AtomicI64 = AtomicI64::new(1);
+    // Diagnostic build: one connection attempt per native process, even on failure.
+    static ATTEMPTED: AtomicBool = AtomicBool::new(false);
     // SAFETY: the app hands over a socket fd it no longer uses.
     let iap = unsafe { std::os::unix::net::UnixStream::from_raw_fd(iap_fd) };
     let (Ok(vm), Ok(callbacks)) = (env.get_java_vm(), env.new_global_ref(callbacks)) else {
         return 0;
     };
+    if ATTEMPTED.swap(true, Ordering::AcqRel) {
+        tracing::warn!("BMW TEST 09C: subsequent native connection blocked; stop app after a failed test");
+        return 0;
+    }
     let name = string(&mut env, &name).unwrap_or_else(|| String::from("slipstream"));
     let address = string(&mut env, &bluetooth_address).unwrap_or_default();
     let params = SessionParams {
