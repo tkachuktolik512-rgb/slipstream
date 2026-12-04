@@ -188,6 +188,7 @@ pub async fn run(
     let (creds_tx, mut creds_rx) = mpsc::channel::<WifiCredentials>(4);
     let (ready_tx, ready_rx) = oneshot::channel::<()>();
     let handover = CancellationToken::new();
+    let certificate_capture = Arc::new(std::sync::Mutex::new(None::<Vec<u8>>));
 
     let iap2 = Iap2::start(iap)
         .await
@@ -197,8 +198,10 @@ pub async fn run(
     let mut carplay = AbortOnDropHandle::new(tokio::spawn({
         let identity = params.identity.clone();
         let handover = handover.clone();
+        let capture = certificate_capture.clone();
         async move {
             CarplayInit::new(iap2, creds_tx, ready_tx, identity, handover)
+                .with_certificate_capture(capture)
                 .run()
                 .await
                 .map_err(|e| eyre!("{e:?}"))
@@ -263,6 +266,17 @@ pub async fn run(
     )
     .await?;
 
+    let certificate = certificate_capture.lock().ok().and_then(|saved| saved.clone());
+    let conn = match certificate {
+        Some(cert) => {
+            tracing::info!("BMW TEST 10: Bluetooth public certificate available for tunnel continuity");
+            conn.with_tunnel_peer(params.identity.name.clone(), cert)
+        }
+        None => {
+            tracing::warn!("BMW TEST 10: no Bluetooth certificate; active tunnel negotiation disabled");
+            conn
+        }
+    };
     let codec = params.codec.unwrap_or(if conn.hevc_expected {
         VideoCodec::Hevc
     } else {
