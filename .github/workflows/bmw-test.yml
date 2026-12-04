@@ -1,7 +1,7 @@
-name: BMW TEST 12B - Encrypted RTSP loopback
+name: BMW TEST 12C - Stereo AAC UDP and independent decode
 on:
   push:
-    branches: [bmw-test-12b]
+    branches: [bmw-test-12c]
   workflow_dispatch:
 permissions:
   contents: read
@@ -16,9 +16,14 @@ jobs:
       - name: Run existing and late-media host tests
         run: |
           mkdir -p "$HOME/.cargo"
-          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e BMW_TEST12C_AAC_FILE=/src/target/bmw12c.aac \
             -v "$PWD:/src" -w /src \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
             slipstream-android-build bash -ec 'cargo fetch --locked; python3 slipstream-android/bmw-test02-keepalive.py; cargo test --locked -p libslipstream --lib -- --nocapture'
+      - name: Independent stereo decode
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -v error -y -i target/bmw12c.aac -c:a pcm_s16le target/bmw12c.wav
+          python3 slipstream-android/check-bmw-media.py target/bmw12c.wav
       - name: Offline scope
-        run: echo "TEST 12B uses local TCP and synthetic replies only. No Android APK or vehicle test."
+        run: echo "TEST 12C uses local TCP/UDP and synthetic audio only. No Android APK or vehicle test."
