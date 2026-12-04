@@ -218,7 +218,7 @@ object AndroidAuto {
         val decoder = VideoDecoder(target, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
         // Unlocked: close() holds the lock while it ends a session.
-        started = AaSession(AapLink(socket, context), decoder, g) {
+        started = AaSession(AapLink(socket, context), decoder, g, ScreenStream.current) {
             if (session === started) session = null
         }
         session = started
