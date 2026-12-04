@@ -96,6 +96,33 @@ impl AudioRecorder for Recorder {
 }
 impl Drop for Recorder {fn drop(&mut self){self.stop(false);}}
 
+/// TEST18 isolates the acknowledged AltAudio teardown from any new audio SETUP.
+/// The production diagnostic never opens stream 102 or releases PCM.
+pub(crate) async fn observe_after_teardown(
+    tx: AirPlayTransmitterProxyRef, output: Arc<Output>, duration: Duration,
+) -> eyre::Result<()> {
+    let deadline = tokio::time::sleep(duration);
+    tokio::pin!(deadline);
+    let mut tick = tokio::time::interval(Duration::from_millis(200));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tracing::info!("BMW TEST 18: AltAudio closed; observation only, no MainHighAudio SETUP");
+    loop {
+        tokio::select! {
+            biased;
+            _ = output.stop.cancelled() => return Err(eyre::eyre!("observation cancelled")),
+            err = tx.closed() => return Err(eyre::eyre!("transmitter closed during observation: {err:?}")),
+            _ = tick.tick() => {
+                if !output.fresh() { return Err(eyre::eyre!("PCM/video stale during observation")); }
+            }
+            _ = &mut deadline => {
+                if !output.fresh() { return Err(eyre::eyre!("PCM/video stale at observation end")); }
+                tracing::info!("BMW TEST 18: observation completed; no stream 102 requested");
+                return Ok(());
+            }
+        }
+    }
+}
+
 pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre::Result<()> {
     use eyre::eyre;
     let gate=CancellationToken::new();
