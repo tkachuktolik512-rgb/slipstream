@@ -134,7 +134,7 @@ class SlipstreamService : Service() {
         createChannel(this)
         stopAction = action("Turn off", ACTION_STOP, 0)
         retryAction = action("Reset / Retry once", ACTION_RETRY, 1)
-        probeAction = action("Start media trial (parked only)", ACTION_AUDIO_PROBE, 2)
+        probeAction = action("Audio teardown diagnostic (parked only)", ACTION_AUDIO_PROBE, 2)
         notification = Notification.Builder(this, CHANNEL)
             .setContentTitle(applicationInfo.loadLabel(packageManager))
             .setContentText(WAITING)
@@ -440,7 +440,7 @@ class SlipstreamService : Service() {
             ACTION_DISCONNECT -> handler.post(::disconnect)
             ACTION_AUDIO_PROBE -> handler.post {
                 val accepted = session?.requestAudioProbe() == true
-                Log.i(TAG, "BMW TEST 17B: manual media request accepted locally=$accepted")
+                Log.i(TAG, "BMW TEST 18: manual teardown request accepted locally=$accepted")
                 android.os.Handler(android.os.Looper.getMainLooper()).post {
                     android.widget.Toast.makeText(this,
                         if (accepted) "Media trial requested; maximum 30 s" else "Not ready: wait 30 s, play music, remain in AA",
