@@ -64,6 +64,10 @@ object Native {
     external fun resetConnectionGuard(): Boolean
 
     @JvmStatic
+    external fun updateNowPlaying(handle: Long, status: Int, title: String?,
+        artist: String?, duration: Long, position: Long, appName: String?)
+
+    @JvmStatic
     external fun stopSession(handle: Long)
 
     /** [iface] null reports a failed join, with [detail] the reason; else the MAC. */
