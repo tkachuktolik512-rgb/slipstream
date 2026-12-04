@@ -449,6 +449,7 @@ pub async fn run_video_stream(
     let tunnel_used = tunnel.when_used();
     let tunnel_ready = CancellationToken::new();
     let tunnel_ready_tx = tunnel_ready.clone();
+    let media_tunnel_ready = tunnel_ready.clone();
     let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
@@ -683,8 +684,10 @@ pub async fn run_video_stream(
         } else {
             frames_sent += 1;
             if _audio_guard.is_some() && !audio_ready.is_cancelled() &&
+                (!media_selected || media_tunnel_ready.is_cancelled()) &&
                 stream_started.elapsed() >= Duration::from_secs(2) {
                 audio_ready.cancel();
+                if media_selected { tracing::info!("BMW TEST 11: tunnel verified and video started; media RTP gate released"); }
                 tracing::info!("BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released");
             }
             sent_keyframe = true;
