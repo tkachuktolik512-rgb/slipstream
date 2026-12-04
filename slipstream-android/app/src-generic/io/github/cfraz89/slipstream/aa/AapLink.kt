@@ -194,6 +194,11 @@ class AapLink(private val socket: Socket, context: Context) {
                     appBuffer.get(it)
                 }
             }
+            // MEDIA continuation bytes need not contain a type header, and
+            // may end with a single byte. Keep all bytes for reassembly.
+            if (channel == Channel.AUDIO1 && (flags == 8 || flags == 10)) {
+                return AapMessage(channel, flags.toByte(), -1, 0, plain.size, plain)
+            }
             if (plain.size < AapMessage.TYPE_SIZE) continue
             return AapMessage(channel, flags.toByte(), AapMessage.getShort(plain, 0), AapMessage.TYPE_SIZE, plain.size, plain)
         }
