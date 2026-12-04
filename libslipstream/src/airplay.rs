@@ -913,6 +913,79 @@ mod tests {
     }
 
     #[test]
+    fn bmw_test09b_control_packets() {
+        use catplay_carplay::rtp::{bmw_decode_control as parse, BmwControlPacket as P};
+        // AirPlay example layout: 8-byte header, NTP, next RTP.
+        let mut sync = [0u8;20];
+        sync[..4].copy_from_slice(&[0x80,0xd4,0,4]);
+        sync[4..8].copy_from_slice(&480u32.to_be_bytes());
+        sync[8..16].copy_from_slice(&0x12345678abcdef00u64.to_be_bytes());
+        sync[16..20].copy_from_slice(&960u32.to_be_bytes());
+        assert_eq!(parse(&sync), Some(P::AirplaySync {
+            rtp:480, ntp:0x12345678abcdef00, next_rtp:960,
+        }));
+        let mut timing = [0u8;32];
+        timing[..4].copy_from_slice(&[0x80,0xd2,0,7]);
+        timing[24..32].copy_from_slice(&42u64.to_be_bytes());
+        assert_eq!(parse(&timing), Some(P::AirplayTiming {
+            response:false, origin:0, receive:0, transmit:42,
+        }));
+        timing[1] = 0xd3;
+        assert!(matches!(parse(&timing), Some(P::AirplayTiming { response:true, .. })));
+        let resend = [0x80,0xd5,0,2,0,0,0,0,0,9,0,3];
+        assert_eq!(parse(&resend), Some(P::AirplayRetransmit { first:9, count:3 }));
+        let mut reply = [0u8;16];
+        reply[..4].copy_from_slice(&[0x80,0xd6,0,1]);
+        assert_eq!(parse(&reply), Some(P::AirplayRetransmitReply { bytes:16 }));
+
+        // Standard RTCP sender report (no reception blocks).
+        let mut sr = [0u8;28];
+        sr[..4].copy_from_slice(&[0x80,200,0,6]);
+        sr[4..8].copy_from_slice(&7u32.to_be_bytes());
+        sr[8..16].copy_from_slice(&42u64.to_be_bytes());
+        sr[16..20].copy_from_slice(&480u32.to_be_bytes());
+        sr[20..24].copy_from_slice(&1u32.to_be_bytes());
+        sr[24..28].copy_from_slice(&60u32.to_be_bytes());
+        assert_eq!(parse(&sr), Some(P::RtcpSenderReport {
+            ssrc:7, ntp:42, rtp:480, packets:1, octets:60,
+        }));
+        let rr = [0x80,201,0,1,0,0,0,7];
+        assert_eq!(parse(&rr), Some(P::RtcpReceiverReport { ssrc:7, reports:0 }));
+        for packet in [&sync[..], &timing[..], &resend[..], &reply[..], &sr[..], &rr[..]] {
+            for n in 0..packet.len() {
+                assert_eq!(parse(&packet[..n]), None, "truncated control packet: {n}");
+            }
+        }
+        let mut invalid = sr;
+        invalid[0] = 0x81; // advertises a missing report block
+        assert_eq!(parse(&invalid), None);
+        invalid[0] = 0x80;
+        invalid[2] = 0xff; // impossible length
+        assert_eq!(parse(&invalid), None);
+        assert!(matches!(parse(&[0x80,222,0,0]), Some(P::Unknown { .. })));
+        eprintln!("BMW TEST 09B audio control parser: valid, truncated and malformed cases passed");
+    }
+
+    #[test]
+    fn bmw_test09b_clock_mapping() {
+        use catplay_carplay::clock::NtpU64;
+        // A 480-sample AAC-ELD frame has different durations at different rates.
+        // Derive elapsed time from total sample count, not rounded frame duration.
+        for (rate, frame) in [(16000u64,480u64),(24000,480),(44100,480),(44100,1024)] {
+            let origin = 0xffff_ff00u32;
+            for packets in [0u64, 1, 100, 10000] {
+                let samples = packets*frame;
+                let stamp = origin.wrapping_add(samples as u32);
+                assert_eq!(stamp.wrapping_sub(origin) as u64, samples);
+                let nanos = i128::from(samples)*1_000_000_000/i128::from(rate);
+                let ntp = NtpU64::from_monotonic_nanos(nanos);
+                assert!((ntp.as_nanos()-nanos).abs() <= 1);
+            }
+        }
+        eprintln!("BMW TEST 09B sample-clock mapping and RTP wraparound passed");
+    }
+
+    #[test]
     fn bmw_test09_rtp_aac_roundtrip() {
         use catplay_carplay::audio::{AudioStreamBasicDescription as Asbd, AudioSink,
             codec::{AudioEncoderFactory, AudioDecoder, AudioDecoderFactory,
