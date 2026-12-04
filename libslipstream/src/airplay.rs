@@ -412,6 +412,10 @@ pub async fn run_video_stream(
     // Reassert the latest negotiated state once, after the control session's
     // initial messages have been queued. Never overwrite the accessory's
     // resource constraints or assert a fictitious controller-owned screen.
+    let mode_observer = mode_state_rx.clone();
+    let mode_ack = CancellationToken::new();
+    let mode_ack_worker = mode_ack.clone();
+    let tunnel_observer = tunnel_ready.clone();
     let mode_tx = tx.clone();
     let _reassert_guard = abort_on_drop(tokio::spawn(async move {
         tunnel_ready.cancelled().await;
@@ -419,7 +423,10 @@ pub async fn run_video_stream(
         let state = *mode_state_rx.borrow();
         tracing::info!(?state, "BMW TEST 10: reasserting negotiated modes after tunnel proof");
         match tokio::time::timeout(Duration::from_secs(2), mode_tx.assert_modes(state)).await {
-            Ok(Ok(())) => tracing::info!("BMW TEST 10: mode reassertion accepted"),
+            Ok(Ok(())) => {
+                mode_ack_worker.cancel();
+                tracing::info!("BMW TEST 10: mode reassertion accepted");
+            },
             Ok(Err(err)) => tracing::warn!(?err, "BMW TEST 10: mode reassertion rejected"),
             Err(_) => tracing::warn!("BMW TEST 10: mode reassertion timed out"),
         }
@@ -475,6 +482,10 @@ pub async fn run_video_stream(
     let mut frames_sent: u64 = 0;
     let mut last_heartbeat = std::time::Instant::now();
     let mut frames_at_last_heartbeat: u64 = 0;
+    let mut last_audio_observation = std::time::Instant::now();
+    if legacy_bmw {
+        tracing::info!("BMW TEST 12D: passive audio observation only; MainHighAudio disabled");
+    }
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
     // The accessory honours our PTS (`respect_timestamps`), so an evenly-spaced timeline rather
@@ -608,6 +619,20 @@ pub async fn run_video_stream(
             requested_keyframe = false;
         }
 
+        if legacy_bmw && last_audio_observation.elapsed() >= Duration::from_secs(5) {
+            last_audio_observation = std::time::Instant::now();
+            let state = *mode_observer.borrow();
+            tracing::info!(
+                elapsed_ms = stream_started.elapsed().as_millis() as u64,
+                frames_sent, dropped_full,
+                tunnel_proof_queued = tunnel_observer.is_cancelled(),
+                modes_reassertion_ack = mode_ack.is_cancelled(),
+                alt_audio_open = _audio_guard.is_some(),
+                alt_audio_gate = audio_ready.is_cancelled(),
+                ?state,
+                "BMW TEST 12D: audio readiness snapshot (no new SETUP)"
+            );
+        }
         let elapsed = last_heartbeat.elapsed();
         if elapsed >= HEARTBEAT_INTERVAL {
             let sent = frames_sent - frames_at_last_heartbeat;
