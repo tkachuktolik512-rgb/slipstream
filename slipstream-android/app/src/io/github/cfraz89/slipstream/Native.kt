@@ -65,6 +65,15 @@ object Native {
     external fun wifiJoined(handle: Long, iface: String?, detail: String?)
 
     @JvmStatic
+    external fun mediaAudioState(handle: Long): Int
+
+    @JvmStatic
+    external fun pushMediaAudio(handle: Long, pcm: ByteArray, offset: Int, size: Int): Boolean
+
+    @JvmStatic
+    external fun flushMediaAudio(handle: Long)
+
+    @JvmStatic
     external fun pushFrame(
         handle: Long, buffer: ByteBuffer, offset: Int, size: Int, keyframe: Boolean,
         codecConfig: Boolean,
