@@ -446,6 +446,16 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
         wait_for("TEST17B fresh synthetic PCM and video",Duration::from_secs(4),||output.fresh()).await;
         assert!(output.request());assert!(output.take_request());
         output.granted.cancel();
+        // Exercise the TEST18 observation path before the existing laboratory-only
+        // output regression. The diagnostic must neither open 102 nor release PCM.
+        crate::bmw_media_output::observe_after_teardown(
+            tx.clone(),output.clone(),Duration::from_secs(1),
+        ).await.unwrap();
+        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),1);
+        assert_eq!(s.audio_setups.load(Ordering::Acquire),0);
+        assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
+        assert_eq!(s.records.load(Ordering::Acquire),1);
+        assert!(!output.started.load(Ordering::Acquire));
         let mut worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
         // The fixture deliberately delays SETUP by 2.7 s; 86 AAC frames
         // require another ~2 s at 44.1 kHz. Do not charge negotiation
