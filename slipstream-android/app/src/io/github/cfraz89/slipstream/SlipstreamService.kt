@@ -34,6 +34,7 @@ class SlipstreamService : Service() {
         const val ACTION_STOP = "io.github.cfraz89.slipstream.STOP"
         /** Try again after giving up on a unit. */
         const val ACTION_RETRY = "io.github.cfraz89.slipstream.RETRY"
+        private const val ACTION_AUDIO_PROBE = "io.github.cfraz89.slipstream.AUDIO_PROBE17B"
         /**
          * End the session by hand. The unit is then left alone, as one given up on is: until it
          * links afresh, or Retry.
@@ -124,6 +125,7 @@ class SlipstreamService : Service() {
     private var retryNotBefore = 0L
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
+    private lateinit var probeAction: Notification.Action
 
     override fun onCreate() {
         super.onCreate()
@@ -132,6 +134,7 @@ class SlipstreamService : Service() {
         createChannel(this)
         stopAction = action("Turn off", ACTION_STOP, 0)
         retryAction = action("Reset / Retry once", ACTION_RETRY, 1)
+        probeAction = action("Start media trial (parked only)", ACTION_AUDIO_PROBE, 2)
         notification = Notification.Builder(this, CHANNEL)
             .setContentTitle(applicationInfo.loadLabel(packageManager))
             .setContentText(WAITING)
@@ -195,6 +198,8 @@ class SlipstreamService : Service() {
             notification.setContentText(text)
             if (retryable) {
                 notification.setActions(retryAction, stopAction)
+            } else if (text.startsWith("Streaming at")) {
+                notification.setActions(probeAction, stopAction)
             } else {
                 notification.setActions(stopAction)
             }
@@ -433,6 +438,15 @@ class SlipstreamService : Service() {
             }
             ACTION_RETRY -> handler.post(::retry)
             ACTION_DISCONNECT -> handler.post(::disconnect)
+            ACTION_AUDIO_PROBE -> handler.post {
+                val accepted = session?.requestAudioProbe() == true
+                Log.i(TAG, "BMW TEST 17B: manual media request accepted locally=$accepted")
+                android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    android.widget.Toast.makeText(this,
+                        if (accepted) "Media trial requested; maximum 30 s" else "Not ready: wait 30 s, play music, remain in AA",
+                        android.widget.Toast.LENGTH_LONG).show()
+                }
+            }
         }
         return Variant.onStartCommand(this, intent)
     }
