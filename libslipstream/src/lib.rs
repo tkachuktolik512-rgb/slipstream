@@ -9,3 +9,5 @@ pub mod iap2_tunnel;
 pub mod sdp;
 pub mod usb_schema;
 pub mod uuid;
+
+pub mod media_audio;
