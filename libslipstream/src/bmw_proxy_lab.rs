@@ -79,12 +79,12 @@ fn respond(s:&mut TcpStream,codec:&mut AirPlayTransportCodec,resp:RtspResponse) 
     s.set_nonblocking(true).unwrap();
 }
 fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
-    spawn_peer_variant(reject,reject_record,with_alt,false,false)
+    spawn_peer_variant(reject,reject_record,with_alt,false,false,false)
 }
 
 /// TEST19B independently varies the remote response and AltAudio lifetime.
 /// These are synthetic receiver cases, not captures of BMW firmware.
-fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:bool, silent_setup:bool)->Peer {
+fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:bool, silent_setup:bool, silent_feedback:bool)->Peer {
     let control=tcp(); let screen=tcp(); let events=tcp();
     let data=udp(); let alt_data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
     let address=control.local_addr().unwrap();
@@ -215,8 +215,9 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                 }
                             }
                             ("POST","/feedback")=>{
-                                if pending.is_some() {
+                                if pending.is_some() || (silent_setup && stats.audio_setups.load(Ordering::Acquire)>0) {
                                     stats.pending_feedback.fetch_add(1,Ordering::AcqRel);
+                                    if silent_feedback { continue; }
                                 }
                             }
                             ("POST","/command")=>{
@@ -404,29 +405,39 @@ async fn bmw_test16_real_proxy_rejected_record2() {
 
 #[tokio::test]
 async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
-    runtime_worker_case(false,false,false).await;
+    runtime_worker_case(false,false,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_and_real_pcm() {
-    runtime_worker_case(true,false,false).await;
+    runtime_worker_case(true,false,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_rejected_setup_no_media() {
-    runtime_worker_case(true,true,false).await;
+    runtime_worker_case(true,true,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_unanswered_setup_no_media() {
-    runtime_worker_case(true,false,true).await;
+    runtime_worker_case(true,false,true,false).await;
 }
 
-async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
+#[tokio::test]
+async fn bmw20_feedback_timeout_does_not_cancel_delayed_setup() {
+    runtime_worker_case(true,false,false,true).await;
+}
+
+#[tokio::test]
+async fn bmw20_both_unanswered_wait_for_setup_deadline() {
+    runtime_worker_case(true,false,true,true).await;
+}
+
+async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool) {
     tokio::time::timeout(Duration::from_secs(20),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
         use crate::bmw_media_output::Output;
-        let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup);
+        let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback);
         let s=&peer.observed;
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
             homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
@@ -497,11 +508,18 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
         assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
         assert_eq!(s.records.load(Ordering::Acquire),1);
         assert!(!output.started.load(Ordering::Acquire));
+        let trial_started=Instant::now();
         let mut worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
         if reject || silent_setup {
             let result=tokio::time::timeout(Duration::from_secs(10),&mut worker).await
                 .expect("worker failed to terminate on SETUP failure").unwrap();
             assert!(result.is_err());
+            if silent_feedback {
+                assert!(trial_started.elapsed()>=Duration::from_millis(4800),
+                    "SETUP terminated early: {:?}",trial_started.elapsed());
+                assert_eq!(s.pending_feedback.load(Ordering::Acquire),1,"feedback retried after timeout");
+                println!("TEST20 both unanswered: independent SETUP deadline elapsed={:?}",trial_started.elapsed());
+            }
             assert!(output.stop.is_cancelled());
             feed.await.unwrap();
             assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
@@ -537,7 +555,12 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
         assert_eq!(s.alt_teardowns.load(Ordering::Acquire),usize::from(!keep_alt));
         if keep_alt { assert!(s.alt_packets.load(Ordering::Acquire)>alt_before_media,"no concurrent AltAudio RTP"); }
         assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
-        assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
+        if silent_feedback {
+            assert_eq!(s.pending_feedback.load(Ordering::Acquire),1);
+            println!("TEST20 missing feedback did not cancel delayed SETUP; actual RTP received");
+        } else {
+            assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
+        }
         assert_eq!(s.records.load(Ordering::Acquire),2);
         let captured=s.received_aac.lock().unwrap();
         if !keep_alt {

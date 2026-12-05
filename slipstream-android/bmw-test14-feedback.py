@@ -33,8 +33,16 @@ new = '''        info!("Audio setup request to send: {setup:?}");
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tick.tick().await;
-                feedback_client.feedback_payload().await?;
-                info!("BMW TEST14: feedback completed during pending audio SETUP");
+                match feedback_client.feedback_payload().await {
+                    Ok(_) => info!("BMW TEST14: feedback completed during pending audio SETUP"),
+                    Err(RtspError::Timeout) => {
+                        // Feedback is auxiliary. Do not retry it or cancel the
+                        // independent SETUP future on a feedback-only timeout.
+                        info!("BMW TEST20: feedback timeout; waiting for independent SETUP deadline");
+                        std::future::pending::<()>().await;
+                    }
+                    Err(err) => return Err(err),
+                };
             }
             #[allow(unreachable_code)]
             Ok::<(), RtspError>(())
@@ -50,4 +58,4 @@ new = '''        info!("Audio setup request to send: {setup:?}");
 if src.count(old) != 1:
     raise SystemExit("Audio SETUP anchor absent or already patched")
 path.write_text(src.replace(old,new))
-print("TEST14: isolated pending SETUP feedback patch applied; experimental")
+print("TEST20: independent pending SETUP feedback deadline patch applied; experimental")
