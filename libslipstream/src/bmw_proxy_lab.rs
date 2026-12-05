@@ -30,6 +30,7 @@ struct Observed {
     records:AtomicUsize,
     screen_bytes:AtomicUsize,
     audio_setups:AtomicUsize,
+    media_setup_ack:AtomicBool,
     alt_setups:AtomicUsize,
     alt_teardowns:AtomicUsize,
     alt_packets:AtomicUsize,
@@ -79,12 +80,12 @@ fn respond(s:&mut TcpStream,codec:&mut AirPlayTransportCodec,resp:RtspResponse) 
     s.set_nonblocking(true).unwrap();
 }
 fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
-    spawn_peer_variant(reject,reject_record,with_alt,false,false,false)
+    spawn_peer_variant(reject,reject_record,with_alt,false,false,false,true)
 }
 
 /// TEST19B independently varies the remote response and AltAudio lifetime.
 /// These are synthetic receiver cases, not captures of BMW firmware.
-fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:bool, silent_setup:bool, silent_feedback:bool)->Peer {
+fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:bool, silent_setup:bool, silent_feedback:bool, second_record:bool)->Peer {
     let control=tcp(); let screen=tcp(); let events=tcp();
     let data=udp(); let alt_data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
     let address=control.local_addr().unwrap();
@@ -108,8 +109,9 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                 if n>0 { stats.alt_packets.fetch_add(1,Ordering::AcqRel); }
             }
             if let Ok((n,_))=data.recv_from(&mut buf) {
-                // A recorder must not release any samples before RECORD #2.
-                assert!(!reject && !reject_record && !silent_setup && stats.records.load(Ordering::Acquire)==2,"premature RTP");
+                // For TEST21, the existing session RECORD and successful SETUP suffice.
+                assert!(!reject && !reject_record && !silent_setup && stats.media_setup_ack.load(Ordering::Acquire)
+                    && stats.records.load(Ordering::Acquire)==if second_record {2} else {1},"premature RTP");
                 let mut packet=buf[..n].to_vec();
                 use catplay_carplay::rtp::{AsRtpPacket,RtpCipher};
                 let mut cipher=RtpCipher::None;
@@ -194,7 +196,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                         assert_eq!(a.spf,Some(1024),"encoded SETUP samples per access unit");
                                         assert_eq!(a.audio_latency_ms,100,"keep TEST20 baseline latency");
                                         assert!(!a.input);
-                                        if with_alt && keep_alt && !reject && !silent_setup && !silent_feedback && !reject_record {
+                                        if with_alt && keep_alt && !reject && !silent_setup && !silent_feedback && !reject_record && !second_record {
                                             if let Some(path)=std::env::var_os("BMW_TEST20B_SETUP_FILE") {
                                                 std::fs::write(path,&req.payload).unwrap();
                                             }
@@ -217,7 +219,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                             }
                             ("RECORD","/")=>{
                                 let old=stats.records.fetch_add(1,Ordering::AcqRel);
-                                assert!(old<2);
+                                assert!(old < if second_record {2} else {1}, "unexpected RECORD");
                                 if old==1 {
                                     assert!(pending.is_none() && !reject && !silent_setup);
                                     if reject_record {response=RtspResponse::new(req.cseq,HttpStatus::from_code(500));}
@@ -247,6 +249,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                 if pending.as_ref().is_some_and(|(due,_)|Instant::now()>=*due) {
                     let (_,response)=pending.take().unwrap();
                     respond(s,&mut codec,response);
+                    if !reject { stats.media_setup_ack.store(true,Ordering::Release); }
                 }
             }
             thread::sleep(Duration::from_millis(5));
@@ -414,39 +417,59 @@ async fn bmw_test16_real_proxy_rejected_record2() {
 
 #[tokio::test]
 async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
-    runtime_worker_case(false,false,false,false).await;
+    runtime_worker_case(false,false,false,false,true).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_and_real_pcm() {
-    runtime_worker_case(true,false,false,false).await;
+    runtime_worker_case(true,false,false,false,true).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_rejected_setup_no_media() {
-    runtime_worker_case(true,true,false,false).await;
+    runtime_worker_case(true,true,false,false,true).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_unanswered_setup_no_media() {
-    runtime_worker_case(true,false,true,false).await;
+    runtime_worker_case(true,false,true,false,true).await;
 }
 
 #[tokio::test]
 async fn bmw20_feedback_timeout_does_not_cancel_delayed_setup() {
-    runtime_worker_case(true,false,false,true).await;
+    runtime_worker_case(true,false,false,true,true).await;
 }
 
 #[tokio::test]
 async fn bmw20_both_unanswered_wait_for_setup_deadline() {
-    runtime_worker_case(true,false,true,true).await;
+    runtime_worker_case(true,false,true,true,true).await;
 }
 
-async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool) {
+#[tokio::test]
+async fn bmw21_one_record_then_media_setup_and_real_rtp() {
+    runtime_worker_case(true,false,false,false,false).await;
+}
+
+#[tokio::test]
+async fn bmw21_rejected_setup_never_releases_rtp() {
+    runtime_worker_case(true,true,false,false,false).await;
+}
+
+#[tokio::test]
+async fn bmw21_unanswered_setup_never_releases_rtp() {
+    runtime_worker_case(true,false,true,true,false).await;
+}
+
+#[tokio::test]
+async fn bmw21_delayed_setup_missing_feedback_one_record() {
+    runtime_worker_case(true,false,false,true,false).await;
+}
+
+async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool) {
     tokio::time::timeout(Duration::from_secs(20),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
         use crate::bmw_media_output::Output;
-        let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback);
+        let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback,second_record);
         let s=&peer.observed;
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
             homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
@@ -518,7 +541,12 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         assert_eq!(s.records.load(Ordering::Acquire),1);
         assert!(!output.started.load(Ordering::Acquire));
         let trial_started=Instant::now();
-        let mut worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
+        let mut worker=if second_record {
+            tokio::spawn(crate::bmw_media_output::run_sequence(tx.clone(),output.clone(),true))
+        } else {
+            // Call the exact entry point used by the live Android session.
+            tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()))
+        };
         if reject || silent_setup {
             let result=tokio::time::timeout(Duration::from_secs(10),&mut worker).await
                 .expect("worker failed to terminate on SETUP failure").unwrap();
@@ -548,11 +576,11 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         // require another ~2 s at 44.1 kHz. Do not charge negotiation
         // against the RTP capture deadline. Keep production timeouts intact.
         tokio::select! {
-            result=&mut worker=>panic!("TEST17B worker exited before RECORD2 gate: {result:?}"),
-            _=wait_for("TEST17B SETUP + RECORD2 gate",Duration::from_secs(10),
+            result=&mut worker=>panic!("media worker exited before PCM gate: {result:?}"),
+            _=wait_for("media SETUP and PCM gate",Duration::from_secs(10),
                 ||output.started.load(Ordering::Acquire))=>{},
         }
-        println!("TEST17B RECORD2 gate open; capturing 86 AAC access units");
+        println!("media gate open; second_record={second_record}; capturing 86 AAC access units");
         tokio::select! {
             result=&mut worker=>panic!("TEST17B worker exited before RTP capture: {result:?}"),
             _=wait_for("TEST17B 86 AAC RTP packets after gate",Duration::from_secs(4),
@@ -570,14 +598,19 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         } else {
             assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
         }
-        assert_eq!(s.records.load(Ordering::Acquire),2);
+        assert_eq!(s.records.load(Ordering::Acquire),if second_record {2} else {1});
         let captured=s.received_aac.lock().unwrap();
+        if !second_record && !silent_feedback {
+            if let Some(path)=std::env::var_os("BMW_TEST21_AAC_FILE"){
+                std::fs::write(path,&*captured).unwrap();
+            }
+        }
         if !keep_alt {
             if let Some(path)=std::env::var_os("BMW_TEST17B_AAC_FILE"){
                 std::fs::write(path,&*captured).unwrap();
             }
         }
-        println!("TEST19B actual output worker: keep_alt={keep_alt}, second RECORD, 86 AAC units");
+        println!("actual output worker: keep_alt={keep_alt}, second_record={second_record}, 86 AAC units");
         drop(captured);drop(screen);
         s.stop.store(true,Ordering::Release);
         peer.worker.take().unwrap().join().unwrap();

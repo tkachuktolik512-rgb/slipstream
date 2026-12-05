@@ -124,6 +124,11 @@ pub(crate) async fn observe_after_teardown(
 }
 
 pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre::Result<()> {
+    // TEST21: initial session RECORD already succeeded. Do not repeat it.
+    run_sequence(tx,output,false).await
+}
+
+pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Output>, second_record:bool)->eyre::Result<()> {
     use eyre::eyre;
     let gate=CancellationToken::new();
     let _stop=output.stop.clone().drop_guard();
@@ -143,15 +148,21 @@ pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre
     };
     tracing::info!("BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released");
     if !output.fresh(){return Err(eyre!("PCM/video stale after SETUP"));}
-    tokio::select!{
-        biased;
-        _=output.stop.cancelled()=>return Err(eyre!("media cancelled")),
-        v=tokio::time::timeout(Duration::from_secs(3),tx.record())=>v??,
+    if second_record {
+        tokio::select!{
+            biased;
+            _=output.stop.cancelled()=>return Err(eyre!("media cancelled")),
+            v=tokio::time::timeout(Duration::from_secs(3),tx.record())=>v??,
+        }
     }
     if !output.fresh()||!bridge.accept(){return Err(eyre!("media gate not ready"));}
+    if second_record {
+        tracing::info!("BMW TEST 17B: RECORD2 acknowledged; PCM gate open");
+    } else {
+        tracing::info!("BMW TEST 21: SETUP acknowledged; no second RECORD; PCM gate open");
+    }
     gate.cancel();
     output.started.store(true,Ordering::Release);
-    tracing::info!("BMW TEST 17B: RECORD2 acknowledged; PCM gate open");
     tokio::select!{_=output.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
     output.stop.cancel();
     drop(audio);

@@ -518,14 +518,14 @@ pub async fn run_video_stream(
         }
         if !output.fresh() { return; }
         if _retained_alt.is_none() {
-            tracing::warn!("BMW TEST 19C: no accepted AltAudio; stop without media SETUP");
+            tracing::warn!("BMW TEST 21: no accepted AltAudio; stop without media SETUP");
             return;
         }
-        tracing::info!("BMW TEST 19C: retaining AltAudio during one manual MainHighAudio trial");
+        tracing::info!("BMW TEST 21: retaining AltAudio during one manual MainHighAudio trial");
         if let Err(err) = crate::bmw_media_output::run(media_tx, output.clone()).await {
-            tracing::warn!(?err, "BMW TEST 19C: media trial failed; stop session, no retry");
+            tracing::warn!(?err, "BMW TEST 21: media trial failed; stop session, no retry");
         } else {
-            tracing::info!("BMW TEST 19C: bounded media trial ended; no retry");
+            tracing::info!("BMW TEST 21: bounded media trial ended; no retry");
         }
     }));
     let media_cancel = media_output.as_ref().map(|o| o.stop.clone()).unwrap_or_default();
@@ -540,7 +540,7 @@ pub async fn run_video_stream(
     let mut frames_at_last_heartbeat: u64 = 0;
     let mut last_audio_observation = std::time::Instant::now();
     if legacy_bmw {
-        tracing::info!("BMW TEST 19C: MainHighAudio requires manual authorization and retained AltAudio");
+        tracing::info!("BMW TEST 21: MainHighAudio requires manual authorization and retained AltAudio");
     }
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
