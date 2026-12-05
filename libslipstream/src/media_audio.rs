@@ -29,6 +29,8 @@ struct State {
     resource_muted: bool,
     resource_discarded: u64,
     resume_at: Option<std::time::Instant>,
+    first_after_flush: bool,
+    pcm_recovery_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -81,6 +83,8 @@ impl MediaAudio {
             s.frames.clear();
             s.primed = false;
             s.last_packet = None;
+            s.first_after_flush=true;
+            s.pcm_recovery_at=None;
         }
     }
     /// Non-blocking in the network sense: no wait for a receiver, bounded queue.
@@ -91,13 +95,17 @@ impl MediaAudio {
         }
         let Ok(mut s) = self.state.lock() else { return false };
         if s.status != READY { return false; }
-        let now=std::time::Instant::now();
-        if let Some(last)=s.last_packet { s.max_gap_ms=s.max_gap_ms.max(now.duration_since(last).as_millis() as u64); }
-        s.last_packet=Some(now);
         let incoming = bytes.len()/4;
         if s.resource_muted {
             s.resource_discarded+=incoming as u64;
             return false;
+        }
+        let now=std::time::Instant::now();
+        if let Some(last)=s.last_packet { s.max_gap_ms=s.max_gap_ms.max(now.duration_since(last).as_millis() as u64); }
+        s.last_packet=Some(now);
+        if s.first_after_flush {
+            s.first_after_flush=false;
+            s.pcm_recovery_at=Some(now);
         }
         let excess = (s.frames.len()+incoming).saturating_sub(MAX_FRAMES);
         s.frames.drain(..excess);
@@ -148,6 +156,7 @@ impl MediaAudio {
         let out=resample(&input);
         if out.iter().any(|&v|v!=0) {
             if let Some(at)=s.resume_at.take(){ tracing::info!(resume_ms=at.elapsed().as_millis() as u64,"BMW TEST 24: nonzero PCM resumed after resource return"); }
+            if let Some(at)=s.pcm_recovery_at.take(){ tracing::info!(resume_ms=at.elapsed().as_millis() as u64,"BMW TEST 24: first PCM after flush to nonzero encoder output"); }
         }
         out
     }

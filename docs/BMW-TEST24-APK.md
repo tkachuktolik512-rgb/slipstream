@@ -17,8 +17,12 @@ Changes:
   default. Never take from an accessory-owned or borrowed screen by force.
 - Screen ownership loss stops new video enqueue, retains guard and keepalive;
   return to controller requests IDR, never forwards touch while hidden.
-  Steering key mapping unchanged. No speculative permanent screen reclaim
-  without an explicit return/release. If BMW closes screen TCP, CatPlay
+  Steering key mapping unchanged. A no-URL receiver RequestUI may explicitly
+  request foreground (OCBM docs/carplay/06_AV_PIPELINE.md); a permitted
+  user-priority screen claim sends modesChanged and waits for ACK before
+  video. Borrowed screen/Never/native speech/call constraints block it;
+  URLs are not supported. New ChangeModes supersedes a pending UI ACK.
+  No timer-based reclaim or speculative request. If BMW closes screen TCP, CatPlay
   still treats the transport failure as fatal; no unverified second SETUP.
 - Audio worker cancellation no longer cancels video or iAP2; AltAudio guard
   lives with session. Native speech/call or accessory mainAudio gates actual
@@ -34,6 +38,7 @@ Changes:
   with diagnostics; no automatic reconnect on real failure. Existing TEST23
   AA TLS recovery preserved without modifications.
 - Add PCM depth in ms, mute discarded frames and nonzero PCM resume interval;
+  add first accepted PCM after flush to nonzero encoder output interval;
   add per-stream last submitted RTP sequence/timestamp from clear header.
   No buffer sizes, resampling, gain, latency, cipher, stream IDs, RECORD or
   wire descriptors changed. 40ms prebuffer/200ms cap remain in TEST24.

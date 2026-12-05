@@ -13,6 +13,25 @@ pub(crate) fn media_allowed(state: &AirPlayModeState) -> bool {
         state.speech.entity == EntityEnum::None && state.phone_call == EntityEnum::None
 }
 
+// A no-URL RequestUI from the head unit is an explicit foreground request,
+// not a timer-based attempt to steal the display. Never override Never,
+// a borrowed display (camera etc.), or an active native call/speech.
+pub(crate) fn request_ui(current: &ResourceController) -> Option<ResourceController> {
+    if current.phone_call != EntityEnum::None || current.speech.entity != EntityEnum::None {
+        return None;
+    }
+    let mut next=*current;
+    if next.screen.entity()==EntityEnum::Controller { return Some(next); }
+    if next.screen.is_borrowed() || !next.screen.can_take(ResourceTransferPriority::UserInitiated) {
+        return None;
+    }
+    if !next.screen.take_by_controller(&Resource::take(ResourceID::MainScreen,
+        ResourceTransferPriority::UserInitiated,ResourceConstraint::Anytime,ResourceConstraint::Anytime)) {
+        return None;
+    }
+    Some(next)
+}
+
 // Use the existing transactional resource arbitration. An explicit Untake
 // releases permanent ownership; CatPlay serializes an unclaimed resource as
 // ControllerHas. Align the local state with this wire default on that explicit
@@ -85,6 +104,26 @@ mod tests {
         assert!(!change(&mut m,&request(vec![Resource::unborrow(ResourceID::MainAudio)],vec![
             AppState::new(AppStateEnum::PhoneCall,false)])).is_error());
         assert!(media_allowed(&m.serialize_to_state()));
+    }
+    #[test]
+    fn explicit_request_ui_only_reclaims_permitted_screen() {
+        let mut m=controller();
+        let take=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::UserInitiated,ResourceConstraint::Anytime);
+        assert!(!change(&mut m,&request(vec![take],vec![])).is_error());
+        let next=request_ui(&m).expect("permitted user request");
+        assert!(screen_allowed(&next.serialize_to_state()));
+        assert_eq!(next.main_audio,m.main_audio);
+        assert_eq!(m.screen.entity(),EntityEnum::Accessory);
+        let never=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::Never,ResourceConstraint::Never);
+        assert!(!change(&mut m,&request(vec![never],vec![])).is_error());
+        assert!(request_ui(&m).is_none());
+        let mut m=controller();
+        let borrow=Resource::borrow(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::Never);
+        assert!(!change(&mut m,&request(vec![borrow],vec![])).is_error());
+        assert!(request_ui(&m).is_none());
     }
     #[test]
     fn invalid_change_preserves_state() {

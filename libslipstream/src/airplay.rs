@@ -846,11 +846,32 @@ async fn handle_accessory_commands(
         );
     }
     let mut pending: Option<std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>> = None;
+    // Separate acknowledgment for an explicit screen foreground request.
+    type UiPending = (std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>, ResourceController);
+    let mut pending_ui: Option<UiPending> = None;
     let mut claimed = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let mut cmd = tokio::select! {
+            result = async { pending_ui.as_mut().expect("pending UI").0.as_mut().await }, if pending_ui.is_some() => {
+                let (_, previous) = pending_ui.take().expect("pending UI");
+                match result {
+                    Ok(resp) if resp.status == HttpStatus::Ok => {
+                        mode_state_tx.send_replace(modes.serialize_to_state());
+                        let _ = keyframe_tx.try_send(());
+                        tracing::info!(cseq=?resp.cseq, "BMW TEST 24: explicit RequestUI modesChanged acknowledged");
+                    }
+                    result => {
+                        // No intervening ChangeModes transaction (it clears the
+                        // pending future). Do not show video on an uncertain grant.
+                        modes=previous;
+                        mode_state_tx.send_replace(modes.serialize_to_state());
+                        tracing::warn!(?result, "BMW TEST 24: RequestUI grant unconfirmed; screen remains yielded");
+                    }
+                }
+                continue;
+            }
             response = async { pending.as_mut().expect("pending modesChanged").as_mut().await }, if pending.is_some() => {
                 pending = None;
                 let output = media_output.as_ref().expect("media output");
@@ -881,7 +902,7 @@ async fn handle_accessory_commands(
                 }
                 // Do not claim or consume the one attempt while the receiver's
                 // current resource constraints prevent media ownership.
-                if !claimed {
+                if !claimed && pending_ui.is_none() {
                     let Some(next) = bmw17b_resource_candidate(&modes) else { continue; };
                     if !output.take_auto_request() { continue; }
                     tracing::info!("BMW TEST 22: automatic media request accepted locally");
@@ -910,6 +931,10 @@ async fn handle_accessory_commands(
         tracing::info!("BMW TEST 01: accessory command: {:?}", cmd.command().get_type());
         match cmd.command() {
             Command::ChangeModes(change) => {
+                // A fresh receiver transaction supersedes the pending UI ACK.
+                // Keep the latest actual arbitration state; never restore an
+                // obsolete screen grant on a late response.
+                let ui_was_pending = pending_ui.is_some();
                 let before = modes.serialize_to_state();
                 let resp = if legacy_bmw { crate::bmw_resource_policy::change(&mut modes, change) }
                     else { modes.process_request_to_response(change) };
@@ -924,10 +949,53 @@ async fn handle_accessory_commands(
                         output.stop.cancel();
                     }
                 }
-                mode_state_tx.send_replace(after);
+                if !resp.is_error() {
+                    if ui_was_pending {
+                        pending_ui.take();
+                        tracing::info!("BMW TEST 24: ChangeModes supersedes pending RequestUI");
+                    }
+                    mode_state_tx.send_replace(after);
+                }
                 if cmd.respond_plist(HttpStatus::Ok, resp).is_err() {
                     tracing::warn!("BMW TEST 24: ChangeModes response serialization failed");
                     cmd.respond_err();
+                }
+            }
+            Command::RequestUI(ui) if legacy_bmw => {
+                // Source evidence: receiver requestUI is a foreground nudge.
+                // Deep links are not implemented. Respect the current constraints.
+                if ui.url.is_some() {
+                    tracing::info!("BMW TEST 24: RequestUI URL unsupported");
+                    cmd.respond_status(HttpStatus::NotImplemented);
+                    continue;
+                }
+                if pending_ui.is_some() || pending.is_some() {
+                    cmd.respond_status(HttpStatus::Conflict);
+                    continue;
+                }
+                let Some(next)=crate::bmw_resource_policy::request_ui(&modes) else {
+                    tracing::info!("BMW TEST 24: RequestUI blocked by native resource constraints");
+                    cmd.respond_status(HttpStatus::Conflict);
+                    continue;
+                };
+                if modes==next {
+                    cmd.respond_ok();
+                    let _=keyframe_tx.try_send(());
+                    continue;
+                }
+                let state=next.serialize_to_state();
+                let command=Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
+                match tx.send_command_noresp(&command,Duration::from_secs(2)) {
+                    Ok(response) => {
+                        pending_ui=Some((Box::pin(response),modes));
+                        modes=next;
+                        tracing::info!(?state, "BMW TEST 24: explicit RequestUI modesChanged queued");
+                        cmd.respond_ok();
+                    }
+                    Err(err) => {
+                        tracing::warn!(?err, "BMW TEST 24: RequestUI modesChanged queue failed");
+                        cmd.respond_err();
+                    }
                 }
             }
             Command::ForceKeyFrame(_) => {
@@ -950,7 +1018,7 @@ async fn handle_accessory_commands(
                 cmd.respond_ok();
             }
             Command::HidSendReport(r) => {
-                if legacy_bmw && modes.screen.entity() != EntityEnum::Controller {
+                if legacy_bmw && !crate::bmw_resource_policy::screen_allowed(&mode_state_tx.borrow()) {
                     // No touch routing to a hidden CarPlay view.
                     touching = [false; 2];
                     cmd.respond_ok();
