@@ -26,6 +26,9 @@ struct State {
     peak_depth: usize,
     last_packet: Option<std::time::Instant>,
     max_gap_ms: u64,
+    resource_muted: bool,
+    resource_discarded: u64,
+    resume_at: Option<std::time::Instant>,
 }
 
 #[derive(Default)]
@@ -34,6 +37,16 @@ pub struct MediaAudio {
 }
 
 impl MediaAudio {
+    pub(crate) fn set_resource_muted(&self, muted: bool) {
+        if let Ok(mut s)=self.state.lock() {
+            if s.resource_muted == muted { return; }
+            s.resource_muted=muted;
+            s.flushed+=s.frames.len() as u64;
+            s.frames.clear();s.primed=false;s.last_packet=None;
+            s.resume_at=if muted {None} else {Some(std::time::Instant::now())};
+            tracing::info!(muted,"BMW TEST 24: media resource mute transition");
+        }
+    }
     pub fn status(&self) -> i32 {
         self.state.lock().map(|s|s.status).unwrap_or(UNAVAILABLE)
     }
@@ -82,6 +95,10 @@ impl MediaAudio {
         if let Some(last)=s.last_packet { s.max_gap_ms=s.max_gap_ms.max(now.duration_since(last).as_millis() as u64); }
         s.last_packet=Some(now);
         let incoming = bytes.len()/4;
+        if s.resource_muted {
+            s.resource_discarded+=incoming as u64;
+            return false;
+        }
         let excess = (s.frames.len()+incoming).saturating_sub(MAX_FRAMES);
         s.frames.drain(..excess);
         s.dropped += excess as u64;
@@ -100,7 +117,8 @@ impl MediaAudio {
     }
     pub fn log_stats(&self) {
         if let Ok(s)=self.state.lock() {
-            tracing::info!(received_frames=s.received, queue_depth=s.frames.len(), peak_depth=s.peak_depth,
+            tracing::info!(received_frames=s.received, queue_depth=s.frames.len(), queue_depth_ms=s.frames.len()/48, peak_depth=s.peak_depth, peak_depth_ms=s.peak_depth/48,
+                resource_muted=s.resource_muted, resource_discarded_frames=s.resource_discarded,
                 underruns=s.underruns, overflows=s.overflows, overflow_discarded_frames=s.dropped,
                 flush_discarded_frames=s.flushed, silence_output_frames=s.silence_frames,
                 max_packet_gap_ms=s.max_gap_ms, "BMW TEST 23: PCM buffer statistics");
@@ -112,6 +130,9 @@ impl MediaAudio {
         let silence = [0; OUTPUT_FRAMES*2];
         let Ok(mut s) = self.state.lock() else { return silence };
         if s.status != READY { return silence; }
+        // Keep existing RTP clock moving with silence, never feed captured
+        // media while BMW owns mainAudio or is using native speech/calls.
+        if s.resource_muted { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
         if !s.primed && s.frames.len() < PREBUFFER { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
         if s.frames.len() < INPUT_FRAMES {
             if s.primed { s.underruns+=1; }
@@ -124,7 +145,11 @@ impl MediaAudio {
         for frame in &mut input {
             *frame = s.frames.pop_front().unwrap_or([0;2]);
         }
-        resample(&input)
+        let out=resample(&input);
+        if out.iter().any(|&v|v!=0) {
+            if let Some(at)=s.resume_at.take(){ tracing::info!(resume_ms=at.elapsed().as_millis() as u64,"BMW TEST 24: nonzero PCM resumed after resource return"); }
+        }
+        out
     }
 }
 
@@ -196,6 +221,20 @@ mod tests {
         assert_eq!(s.peak_depth,MAX_FRAMES); assert_eq!(s.underruns,1);
         assert_eq!(s.silence_frames,OUTPUT_FRAMES as u64);
         assert_eq!(s.flushed,INPUT_FRAMES as u64); assert!(s.frames.is_empty());
+    }
+    #[test]
+    fn bmw24_resource_mute_drops_old_and_new_pcm_then_resumes() {
+        let b=MediaAudio::default();b.pending();assert!(b.accept());
+        assert!(b.push_pcm(&pcm(4800,1000,1000)));
+        b.set_resource_muted(true);
+        assert!(!b.push_pcm(&pcm(4800,2000,2000)));
+        assert!(b.tick().iter().all(|v|*v==0));
+        b.set_resource_muted(false);
+        assert!(b.tick().iter().all(|v|*v==0));
+        assert!(b.push_pcm(&pcm(4800,3000,-3000)));
+        assert!(b.tick().chunks_exact(2).all(|p|p==[3000,-3000]));
+        let s=b.state.lock().unwrap();
+        assert_eq!(s.resource_discarded,4800);assert_eq!(s.flushed,4800);
     }
     #[test]
     fn bmw_test11_rate_and_channels() {

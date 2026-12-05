@@ -22,3 +22,5 @@ mod bmw_resource_lab;
 mod bmw_proxy_lab;
 
 mod bmw_audio_policy;
+
+mod bmw_resource_policy;

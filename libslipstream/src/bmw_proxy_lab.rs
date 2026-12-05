@@ -607,6 +607,19 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
             assert!(!output.stop.is_cancelled());
             assert!(output.healthy());
             assert!(s.audio_packets.load(Ordering::Acquire)>packets+1000,"continuous RTP stalled");
+            // Exercise the same live media worker and bridge across resource
+            // suspension. This is a local sender test, not a BMW speech test.
+            let before_mute=s.audio_packets.load(Ordering::Acquire);
+            output.bridge.set_resource_muted(true);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(s.audio_packets.load(Ordering::Acquire)>before_mute+40);
+            assert!(!output.stop.is_cancelled());
+            output.bridge.set_resource_muted(false);
+            let before_resume=s.audio_packets.load(Ordering::Acquire);
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            assert!(s.audio_packets.load(Ordering::Acquire)>before_resume+40);
+            assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+            assert_eq!(s.records.load(Ordering::Acquire),1);
             assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
             assert_eq!(s.records.load(Ordering::Acquire),1);
             println!("TEST22 continuous: survived old 30-second limit; received {} RTP packets",s.audio_packets.load(Ordering::Acquire));

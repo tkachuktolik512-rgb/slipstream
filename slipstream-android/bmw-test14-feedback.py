@@ -123,6 +123,7 @@ rtp += r'''
 struct BmwRtpStats {
     prepared: u64, sent: u64, lost: u64, bytes: u64,
     max_gap_ms: u64, last_send: Option<std::time::Instant>,
+    last_seq: Option<u16>, last_timestamp: Option<u32>,
     last_report: Option<std::time::Instant>,
 }
 impl BmwRtpStats {
@@ -133,6 +134,12 @@ impl BmwRtpStats {
         self.lost+=(batch.len()-sent) as u64;
         self.bytes+=batch.iter().take(sent).map(|p|p.len() as u64).sum::<u64>();
         if sent>0 {
+            // RTP sequence and timestamp are in the clear fixed header.
+            // Report only numeric header counters; no ciphertext or keys.
+            if let Some(p)=batch.get(sent-1).filter(|p|p.len()>=12) {
+                self.last_seq=Some(u16::from_be_bytes([p[2],p[3]]));
+                self.last_timestamp=Some(u32::from_be_bytes([p[4],p[5],p[6],p[7]]));
+            }
             if let Some(prev)=self.last_send { self.max_gap_ms=self.max_gap_ms.max(now.duration_since(prev).as_millis() as u64); }
             self.last_send=Some(now);
         }
@@ -142,8 +149,8 @@ impl BmwRtpStats {
         }
     }
     fn report(&self, stream: StreamType, reason: &str) {
-        log::info!("BMW TEST 23: RTP statistics stream={} reason={} prepared={} submitted={} not_submitted={} bytes={} max_submission_gap_ms={}",
-            stream as u8,reason,self.prepared,self.sent,self.lost,self.bytes,self.max_gap_ms);
+        log::info!("BMW TEST 23: RTP statistics stream={} reason={} prepared={} submitted={} not_submitted={} bytes={} max_submission_gap_ms={} last_sequence={:?} last_timestamp={:?}",
+            stream as u8,reason,self.prepared,self.sent,self.lost,self.bytes,self.max_gap_ms,self.last_seq,self.last_timestamp);
     }
 }
 '''
