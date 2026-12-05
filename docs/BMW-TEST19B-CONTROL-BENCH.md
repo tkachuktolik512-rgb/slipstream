@@ -18,3 +18,6 @@ APK assembly; the existing TEST19 bench workflow runs again on this commit.
 The original TEST17B delayed/rejected cases remain. Review actual CI logs
 before judging results. A separate vehicle compatibility decision is still
 needed; no automatic enablement of 102.
+
+## Baseline and CI restart
+TEST19 run 47447618387 completed successfully: 56 passed, 0 failed, including all six capability tests. The TEST19B commit was pushed while Actions was unavailable; after the owner re-enabled Actions, this documentation commit requests a fresh push-triggered run of the existing bench workflow. Expected test count: 59. No APK or vehicle approval implied.
