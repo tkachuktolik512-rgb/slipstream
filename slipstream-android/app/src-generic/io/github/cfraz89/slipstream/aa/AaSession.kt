@@ -4,6 +4,8 @@ package io.github.cfraz89.slipstream.aa
 
 import android.os.SystemClock
 import java.io.ByteArrayOutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
 import io.github.cfraz89.slipstream.ScreenStream
 import android.util.SparseIntArray
 import io.github.cfraz89.slipstream.aa.proto.Common
@@ -61,14 +63,26 @@ class AaSession(
     private var peakRight = 0
     private var lastMediaLog = 0L
     @Volatile private var running = false
+    @Volatile private var protocolReady = false
+    @Volatile private var phase = "NEW"
+    @Volatile var videoReadySinceMs = 0L
+        private set
+    private val ended = AtomicBoolean(false)
+    private val finished = CountDownLatch(1)
+    private var reader: Thread? = null
     /** Down pointers in the order they went down, with their last position. */
     private val pointers = LinkedHashMap<Int, Pair<Int, Int>>()
 
     fun start() {
         running = true
+        phase = "HANDSHAKE"
         decoder.onNeedKeyframe = ::refocus
-        Thread({
-            if (link.handshake()) {
+        reader = Thread({
+            try {
+                if (!link.handshake()) return@Thread
+                if (!running) return@Thread
+                protocolReady = true
+                phase = "AUTH_COMPLETE"
                 while (running) {
                     val message = link.read() ?: break
                     try {
@@ -77,33 +91,60 @@ class AaSession(
                         AaLog.e("Couldn't handle a message on channel ${message.channel}", e)
                     }
                 }
+            } catch (e: Exception) {
+                AaLog.e("TEST23 AA session failed phase=$phase", e)
+            } finally {
+                end()
             }
-            end()
-        }, "slipstream-aa").start()
+        }, "slipstream-aa").apply { start() }
     }
+
+    /** The dialler waits for complete cleanup before creating another engine. */
+    fun awaitEnd() = finished.await()
 
     fun stop() {
-        if (!running) return
-        link.sendEncrypted(byebye())
-        SystemClock.sleep(150)
-        end()
-    }
-
-    @Synchronized
-    private fun end() {
-        if (!running) return
+        // Closing the socket unblocks a pending read or TLS write. Never wait
+        // indefinitely for a failed peer to process a goodbye.
+        if (running && protocolReady && Thread.currentThread() === reader) send(byebye())
         running = false
         link.close()
-        decoder.stop()
-        audio?.flushMediaAudio()
-        mediaSummary("end")
-        AaLog.i("Session ended")
-        onEnded()
+        if (Thread.currentThread() !== reader) {
+            try { reader?.join(2000) } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
     }
 
-    private fun send(message: AapMessage) {
-        if (running) link.sendEncrypted(message)
+    private fun end() {
+        if (!ended.compareAndSet(false, true)) return
+        running = false
+        protocolReady = false
+        link.close()
+        decoder.onNeedKeyframe = null
+        try {
+            decoder.stop()
+        } catch (e: Exception) {
+            AaLog.e("TEST23 AA decoder cleanup", e)
+        } finally {
+            try {
+                synchronized(this) {
+                    mediaActive = false
+                    fragment = null
+                    fragmentDiscard = false
+                    sessionIds.clear()
+                    pointers.clear()
+                    audio?.flushMediaAudio()
+                    mediaSummary("end")
+                }
+            } finally {
+                AaLog.i("Session ended; TEST23 AA last phase=$phase")
+                try { onEnded() } finally { finished.countDown() }
+            }
+        }
     }
+
+    private fun send(message: AapMessage): Boolean =
+        running && protocolReady && link.sendEncrypted(message)
 
     /** Video focus dropped and taken back, which Android Auto answers with a keyframe. */
     private fun refocus() {
@@ -168,7 +209,7 @@ class AaSession(
         val flags = message.flags.toInt() and 0xff
         val maxPcm = 38400 // 200 ms at 48 kHz/16-bit/stereo
         fun ack() {
-            if (running && link.sendEncrypted(mediaAck(message.channel, sessionIds.get(message.channel)))) ackWrites++
+            if (send(mediaAck(message.channel, sessionIds.get(message.channel)))) ackWrites++
             else ackFailures++
         }
         fun count(bytes: ByteArray, offset: Int, size: Int) {
@@ -187,6 +228,10 @@ class AaSession(
                 peakLeft = maxOf(peakLeft, kotlin.math.abs(l))
                 peakRight = maxOf(peakRight, kotlin.math.abs(r))
                 i += 4
+            }
+            if (mediaPackets == 0L) {
+                phase = "PCM_RECEIVED"
+                AaLog.i("TEST23 AA phase FIRST_PCM")
             }
             mediaPackets++
             mediaBytes += size.toLong()
@@ -249,7 +294,10 @@ class AaSession(
             Control.ControlMsgType.MESSAGE_SERVICE_DISCOVERY_REQUEST_VALUE -> {
                 val request = message.parse(Control.ServiceDiscoveryRequest.newBuilder()).build()
                 AaLog.i("Service discovery from ${request.phoneName}")
-                send(discovery())
+                if (send(discovery())) {
+                    phase = "DISCOVERY"
+                    AaLog.i("TEST23 AA phase DISCOVERY_RESPONSE")
+                }
             }
             Control.ControlMsgType.MESSAGE_PING_REQUEST_VALUE -> send(
                 AapMessage(
@@ -271,9 +319,13 @@ class AaSession(
                         Control.ByeByeResponse.newBuilder().build(),
                     ),
                 )
-                end()
+                running = false
+                link.close()
             }
-            Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE -> end()
+            Control.ControlMsgType.MESSAGE_BYEBYE_RESPONSE_VALUE -> {
+                running = false
+                link.close()
+            }
             Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_REQUEST_VALUE -> {
                 // Preserve existing focus policy; log requests separately from actual received PCM.
                 val request = message.parse(Control.AudioFocusRequestNotification.newBuilder()).build()
@@ -287,12 +339,13 @@ class AaSession(
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
                     else -> Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS
                 }
-                send(
+                val sent = send(
                     AapMessage(
                         message.channel, Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_NOTIFICATION_VALUE,
                         Control.AudioFocusNotification.newBuilder().setFocusState(state).build(),
                     ),
                 )
+                AaLog.i("TEST23 AA focus response=$state sent=$sent")
             }
         }
     }
@@ -324,7 +377,11 @@ class AaSession(
                     ),
                 )
                 // No projection screen to wait for: the encoder's surface is always ready.
-                if (message.channel == Channel.VIDEO) send(videoFocus(gain = true, unsolicited = true))
+                if (message.channel == Channel.VIDEO && send(videoFocus(gain = true, unsolicited = true))) {
+                    if (videoReadySinceMs == 0L) videoReadySinceMs = SystemClock.elapsedRealtime()
+                    phase = "VIDEO_CONFIGURED"
+                    AaLog.i("TEST23 AA phase VIDEO_CONFIGURED")
+                }
             }
             Media.MsgType.MEDIA_MESSAGE_START_VALUE -> {
                 val start = message.parse(Media.Start.newBuilder()).build()
@@ -334,6 +391,7 @@ class AaSession(
                     fragmentDiscard = false
                     audio?.flushMediaAudio()
                     mediaActive = start.configurationIndex == 0
+                    if (mediaActive) phase = "MEDIA_STARTED"
                     AaLog.i("BMW TEST 17A: AA MEDIA start session=${start.sessionId} config=${start.configurationIndex} active=$mediaActive")
                 }
             }

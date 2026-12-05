@@ -26,6 +26,8 @@ import io.github.cfraz89.slipstream.aa.proto.Control.Service.MediaSinkService.Vi
 import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
+import java.util.concurrent.atomic.AtomicReference
+import android.os.SystemClock
 import kotlin.math.roundToInt
 
 /**
@@ -38,11 +40,16 @@ object AndroidAuto {
     private const val PORT = 5277
     private const val CONNECT_TIMEOUT_MS = 800
     private const val RETRY_MS = 2_000L
+    private const val MAX_RECOVERY_ATTEMPTS = 3
+    private const val STABLE_MS = 30_000L
     /** How often a missing server is logged, in tries. */
     private const val LOG_EVERY = 15
 
     @Volatile private var running = false
-    @Volatile private var session: AaSession? = null
+    private val sessionRef = AtomicReference<AaSession?>(null)
+    private val session get() = sessionRef.get()
+    @Volatile private var generation = 0L
+    private fun current(generation: Long) = running && this.generation == generation
     private var dialler: Thread? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
@@ -86,6 +93,8 @@ object AndroidAuto {
      */
     @Synchronized
     fun open(context: Context, width: Int, height: Int, target: Surface): Runnable {
+        if (running) close(generation)
+        val gen = ++generation
         val g = geometry(width, height)
         geometry = g
         val app = context.applicationContext
@@ -95,65 +104,82 @@ object AndroidAuto {
         wifiLock = app.getSystemService(WifiManager::class.java)
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
         running = true
-        dialler = Thread({ dial(app, g, target) }, "slipstream-aa-dial").apply { start() }
+        val owner = ScreenStream.current
+        dialler = Thread({ dial(app, g, target, gen, owner) }, "slipstream-aa-dial").apply { start() }
         AaLog.i("Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi")
-        return Runnable { close() }
+        return Runnable { close(gen) }
     }
 
     @Synchronized
-    private fun close() {
+    private fun close(gen: Long) {
+        if (generation != gen) return
         running = false
+        generation++
         dialler?.interrupt()
         dialler = null
-        session?.stop()
-        session = null
+        sessionRef.getAndSet(null)?.stop()
         wakeLock?.release()
         wakeLock = null
         wifiLock?.release()
         wifiLock = null
     }
 
-    private fun dial(context: Context, g: AaGeometry, initial: Surface) {
+    private fun dial(context: Context, g: AaGeometry, initial: Surface, gen: Long, owner: ScreenStream?) {
         var target = initial
-        /** The notice drawn into [target], which leaves it taken: a decoder needs a fresh one. */
         var noticeShown = false
         var tries = 0
+        var connectedBefore = false
+        var failures = 0
+        var replaceSurface = false
         try {
-            while (running) {
-                if (session == null) {
-                    val socket = Socket()
-                    try {
-                        socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
-                        AaLog.i("Connected to Android Auto's head unit server")
-                        tries = 0
-                        found(context, true)
-                        if (noticeShown) {
-                            ScreenStream.current?.newInputSurface()?.let { target = it }
-                            noticeShown = false
-                        }
-                    } catch (e: IOException) {
-                        socket.close()
-                        found(context, false)
-                        if (!noticeShown) noticeShown = showNotice(target)
-                        if (tries++ % LOG_EVERY == 0) {
-                            AaLog.w(
-                                "No head unit server on :$PORT; in Android Auto's settings tap Version " +
-                                    "10 times, then ⋮ → Start head unit server",
-                            )
-                        }
-                        Thread.sleep(RETRY_MS)
-                        continue
-                    }
-                    try {
-                        start(context, socket, g, target)
-                    } catch (e: Exception) {
-                        AaLog.e("Couldn't start a session", e)
-                        socket.close()
-                    }
+            while (current(gen)) {
+                if (connectedBefore && failures >= MAX_RECOVERY_ATTEMPTS) {
+                    AaLog.w("TEST23 AA recovery exhausted; CarPlay retained; reopen AA or restart its head unit server")
+                    return
                 }
-                Thread.sleep(RETRY_MS)
+                val socket = Socket()
+                try {
+                    socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
+                    if (!current(gen)) return
+                    AaLog.i("Connected to Android Auto's head unit server; TEST23 generation=$gen recovery=$failures")
+                    tries = 0
+                    found(context, true)
+                    connectedBefore = true
+                    if (noticeShown || replaceSurface) {
+                        // A released decoder may still hold its old producer surface.
+                        // Replace only the inner AA surface, not the CarPlay encoder.
+                        target = owner?.newInputSurface() ?: throw IOException("AA relay surface unavailable")
+                        noticeShown = false
+                        replaceSurface = false
+                    }
+                    val started = start(context, socket, g, target, gen, owner) ?: return
+                    started.awaitEnd()
+                    if (!current(gen)) return
+                    val stable = started.videoReadySinceMs != 0L &&
+                        SystemClock.elapsedRealtime() - started.videoReadySinceMs >= STABLE_MS
+                    failures = if (stable) 0 else failures + 1
+                    replaceSurface = true
+                    AaLog.i("TEST23 AA cleanup complete; stable=$stable; consecutive failures=$failures")
+                } catch (e: IOException) {
+                    found(context, false)
+                    if (connectedBefore) failures++
+                    else if (!noticeShown && current(gen)) noticeShown = showNotice(target)
+                    if (tries++ % LOG_EVERY == 0 || connectedBefore)
+                        AaLog.w("TEST23 AA server/transport unavailable: ${e.javaClass.simpleName}")
+                } catch (e: InterruptedException) {
+                    throw e
+                } catch (e: Exception) {
+                    AaLog.e("Couldn't start a session", e)
+                    failures++
+                    replaceSurface = true
+                } finally {
+                    try { socket.close() } catch (ignored: IOException) {}
+                }
+                if (!current(gen)) return
+                Thread.sleep(RETRY_MS * (1L shl failures.coerceIn(0, 2)))
             }
         } catch (ignored: InterruptedException) {
+            Thread.currentThread().interrupt()
         }
     }
 
@@ -210,20 +236,21 @@ object AndroidAuto {
     }
 
     @Synchronized
-    private fun start(context: Context, socket: Socket, g: AaGeometry, target: Surface) {
-        if (!running) {
+    private fun start(context: Context, socket: Socket, g: AaGeometry, target: Surface, gen: Long, owner: ScreenStream?): AaSession? {
+        if (!current(gen)) {
             socket.close()
-            return
+            return null
         }
         val decoder = VideoDecoder(target, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
-        // Unlocked: close() holds the lock while it ends a session.
-        started = AaSession(AapLink(socket, context), decoder, g, ScreenStream.current) {
-            if (session === started) session = null
+        // A stale callback cannot clear a newer session.
+        started = AaSession(AapLink(socket, context), decoder, g, owner) {
+            sessionRef.compareAndSet(started, null)
         }
-        session = started
-        ScreenStream.current?.crop(contentWidth.toFloat() / g.frameWidth, contentHeight.toFloat() / g.frameHeight)
+        owner?.crop(contentWidth.toFloat() / g.frameWidth, contentHeight.toFloat() / g.frameHeight)
+        sessionRef.set(started)
         started.start()
+        return started
     }
 
     /**
@@ -263,27 +290,33 @@ object AndroidAuto {
 
     /** Keys in order, off the caller's thread, for [presses] to time. */
     private val keys = Handler(HandlerThread("slipstream-aa-keys").apply { start() }.looper)
-    private val presses = Presses(keys) { action, down -> perform(action, down) }
+    private var keySession: AaSession? = null
+    private var presses: Presses? = null
 
     /** A switchgear key, as the profile's mapping maps it; media keys as they are. */
     fun key(context: Context, code: Int, down: Boolean) {
+        val target = session ?: return
         keys.post {
-            val input = Input.of(code)
-            if (input == null) {
-                session?.key(code, down)
-            } else {
-                presses.press(Mappings.active(context), input, down)
+            if (session !== target) return@post
+            if (keySession !== target) {
+                keySession = target
+                presses = Presses(keys) { action, held ->
+                    if (session === target) perform(target, action, held)
+                }
             }
+            val input = Input.of(code)
+            if (input == null) target.key(code, down)
+            else presses?.press(Mappings.active(context), input, down)
         }
     }
 
     /** Back or home from the phone remote's own buttons, not the switchgear's: as they are, unmapped. */
     fun navigate(code: Int, down: Boolean) {
-        keys.post { session?.key(code, down) }
+        val target = session ?: return
+        keys.post { if (session === target) target.key(code, down) }
     }
 
-    private fun perform(action: Action, down: Boolean) {
-        val s = session ?: return
+    private fun perform(s: AaSession, action: Action, down: Boolean) {
         val mapped = when (action) {
             // Without a rotary controller, which moves Android Auto's rail to the bottom.
             Action.NEXT -> KeyEvent.KEYCODE_DPAD_DOWN

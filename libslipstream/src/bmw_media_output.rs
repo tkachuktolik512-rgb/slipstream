@@ -93,8 +93,10 @@ impl AudioRecorder for Recorder {
             let mut tick=tokio::time::interval(Duration::from_millis(10));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut first=true;
+            let mut stats_at=Instant::now();
             loop {
                 tokio::select!{biased;_=stop.cancelled()=>break,_=tick.tick()=>{}}
+                if stats_at.elapsed()>=Duration::from_secs(5) { bridge.log_stats(); stats_at=Instant::now(); }
                 let Ok(mut s)=sink.lock()else{break};
                 if stop.is_cancelled(){break;}
                 if s.writable()>=882 {
@@ -152,7 +154,7 @@ pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Outpu
     let _stop=output.stop.clone().drop_guard();
     let bridge=output.bridge.clone();
     struct Disable(Arc<MediaAudio>);
-    impl Drop for Disable {fn drop(&mut self){self.0.disable();}}
+    impl Drop for Disable {fn drop(&mut self){self.0.disable();self.0.log_stats();}}
     let _disable=Disable(bridge.clone());
     if !output.fresh(){return Err(eyre!("stale PCM or video before SETUP"));}
     bridge.pending();

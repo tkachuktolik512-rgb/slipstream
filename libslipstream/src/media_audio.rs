@@ -19,6 +19,13 @@ struct State {
     primed: bool,
     received: u64,
     dropped: u64,
+    underruns: u64,
+    overflows: u64,
+    flushed: u64,
+    silence_frames: u64,
+    peak_depth: usize,
+    last_packet: Option<std::time::Instant>,
+    max_gap_ms: u64,
 }
 
 #[derive(Default)]
@@ -49,14 +56,18 @@ impl MediaAudio {
     pub fn disable(&self) {
         if let Ok(mut s) = self.state.lock() {
             s.status = UNAVAILABLE;
+            s.flushed += s.frames.len() as u64;
             s.frames.clear();
             s.primed = false;
+            s.last_packet = None;
         }
     }
     pub fn flush(&self) {
         if let Ok(mut s) = self.state.lock() {
+            s.flushed += s.frames.len() as u64;
             s.frames.clear();
             s.primed = false;
+            s.last_packet = None;
         }
     }
     /// Non-blocking in the network sense: no wait for a receiver, bounded queue.
@@ -67,14 +78,19 @@ impl MediaAudio {
         }
         let Ok(mut s) = self.state.lock() else { return false };
         if s.status != READY { return false; }
+        let now=std::time::Instant::now();
+        if let Some(last)=s.last_packet { s.max_gap_ms=s.max_gap_ms.max(now.duration_since(last).as_millis() as u64); }
+        s.last_packet=Some(now);
         let incoming = bytes.len()/4;
         let excess = (s.frames.len()+incoming).saturating_sub(MAX_FRAMES);
         s.frames.drain(..excess);
         s.dropped += excess as u64;
+        if excess>0 { s.overflows+=1; }
         for frame in bytes.chunks_exact(4) {
             s.frames.push_back([i16::from_le_bytes([frame[0],frame[1]]),
                                 i16::from_le_bytes([frame[2],frame[3]])]);
         }
+        s.peak_depth=s.peak_depth.max(s.frames.len());
         let first = s.received == 0;
         s.received += incoming as u64;
         if first {
@@ -82,14 +98,24 @@ impl MediaAudio {
         }
         true
     }
+    pub fn log_stats(&self) {
+        if let Ok(s)=self.state.lock() {
+            tracing::info!(received_frames=s.received, queue_depth=s.frames.len(), peak_depth=s.peak_depth,
+                underruns=s.underruns, overflows=s.overflows, overflow_discarded_frames=s.dropped,
+                flush_discarded_frames=s.flushed, silence_output_frames=s.silence_frames,
+                max_packet_gap_ms=s.max_gap_ms, "BMW TEST 23: PCM buffer statistics");
+        }
+    }
     /// Produce exactly 10 ms of output. Prebuffer before beginning; on underrun
     /// return silence and rebuild the buffer. Do not replay old packets.
     pub fn tick(&self) -> [i16; OUTPUT_FRAMES*2] {
         let silence = [0; OUTPUT_FRAMES*2];
         let Ok(mut s) = self.state.lock() else { return silence };
         if s.status != READY { return silence; }
-        if !s.primed && s.frames.len() < PREBUFFER { return silence; }
+        if !s.primed && s.frames.len() < PREBUFFER { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
         if s.frames.len() < INPUT_FRAMES {
+            if s.primed { s.underruns+=1; }
+            s.silence_frames+=OUTPUT_FRAMES as u64;
             s.primed = false;
             return silence;
         }
@@ -156,6 +182,20 @@ mod tests {
         bridge.disable();
         assert!(!bridge.push_pcm(&pcm(480,3,3)));
         assert!(!bridge.accept());
+    }
+    #[test]
+    fn bmw23_pcm_counters_do_not_change_queue_policy() {
+        let b=MediaAudio::default(); b.pending(); assert!(b.accept());
+        assert!(b.push_pcm(&pcm(MAX_FRAMES,1,1)));
+        assert!(b.push_pcm(&pcm(MAX_FRAMES,2,2)));
+        for _ in 0..MAX_FRAMES/INPUT_FRAMES { b.tick(); }
+        b.tick();
+        assert!(b.push_pcm(&pcm(INPUT_FRAMES,3,3))); b.flush();
+        let s=b.state.lock().unwrap();
+        assert_eq!(s.overflows,1); assert_eq!(s.dropped,MAX_FRAMES as u64);
+        assert_eq!(s.peak_depth,MAX_FRAMES); assert_eq!(s.underruns,1);
+        assert_eq!(s.silence_frames,OUTPUT_FRAMES as u64);
+        assert_eq!(s.flushed,INPUT_FRAMES as u64); assert!(s.frames.is_empty());
     }
     #[test]
     fn bmw_test11_rate_and_channels() {

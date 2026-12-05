@@ -43,6 +43,9 @@ class AapLink(private val socket: Socket, context: Context) {
     private val engine: SSLEngine = sslContext(context).createSSLEngine("android-auto", 5277).apply {
         useClientMode = true
     }
+    private val records = AaTlsRecords(engine, output)
+    @Volatile private var authenticated = false
+    @Volatile private var closed = false
     private val netBuffer = ByteBuffer.allocateDirect(engine.session.packetBufferSize)
     private val appBuffer = ByteBuffer.allocateDirect(maxOf(AapMessage.BUFFER_LENGTH, engine.session.applicationBufferSize + 50))
     private val header = ByteArray(4)
@@ -56,19 +59,21 @@ class AapLink(private val socket: Socket, context: Context) {
 
     /** Version exchange, TLS, then authentication complete. False on any failure. */
     fun handshake(): Boolean {
-        send(AapMessage.VERSION_REQUEST, AapMessage.VERSION_REQUEST.size)
+        AaLog.i("TEST23 AA phase VERSION_REQUEST")
+        if (!send(AapMessage.VERSION_REQUEST, AapMessage.VERSION_REQUEST.size)) return false
         val response = readPlain() ?: return false
         if (response.first != TYPE_VERSION_RESPONSE) {
             AaLog.e("Expected a version response, got type ${response.first}")
             return false
         }
+        AaLog.i("TEST23 AA phase VERSION_RESPONSE; TLS handshake starting")
         engine.beginHandshake()
-        val deadline = System.currentTimeMillis() + HANDSHAKE_TIMEOUT_MS
+        val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L
         var pending = ByteArray(0)
         while (engine.handshakeStatus != HandshakeStatus.FINISHED &&
             engine.handshakeStatus != HandshakeStatus.NOT_HANDSHAKING
         ) {
-            if (System.currentTimeMillis() > deadline) {
+            if (System.nanoTime() > deadline || closed) {
                 AaLog.e("TLS handshake timed out")
                 return false
             }
@@ -77,21 +82,29 @@ class AapLink(private val socket: Socket, context: Context) {
                     netBuffer.clear()
                     val result = engine.wrap(ByteBuffer.allocate(0), netBuffer)
                     runTasks()
+                    if (result.status != Status.OK) {
+                        AaLog.e("TLS handshake wrap failed: ${result.status}")
+                        return false
+                    }
                     val out = ByteArray(result.bytesProduced())
                     netBuffer.flip()
                     netBuffer.get(out)
                     val message = AapMessage.raw(0, 3, TYPE_ENCAPSULATED_SSL, out)
-                    send(message, message.size)
+                    if (!send(message, message.size)) return false
                 }
                 HandshakeStatus.NEED_UNWRAP -> {
-                    if (pending.isEmpty()) pending = readPlain()?.second ?: return false
+                    if (pending.isEmpty()) pending = readHandshakePayload() ?: return false
                     appBuffer.clear()
                     val data = ByteBuffer.wrap(pending)
                     val result = engine.unwrap(data, appBuffer)
                     runTasks()
                     when (result.status) {
                         Status.OK -> pending = ByteArray(data.remaining()).also { data.get(it) }
-                        Status.BUFFER_UNDERFLOW -> pending += readPlain()?.second ?: return false
+                        Status.BUFFER_UNDERFLOW -> {
+                            val more = readHandshakePayload() ?: return false
+                            if (pending.size + more.size > 262144) return false
+                            pending += more
+                        }
                         else -> {
                             AaLog.e("TLS unwrap failed: ${result.status}")
                             return false
@@ -105,8 +118,13 @@ class AapLink(private val socket: Socket, context: Context) {
                 }
             }
         }
-        send(AapMessage.AUTH_COMPLETE, AapMessage.AUTH_COMPLETE.size)
-        AaLog.i("Handshake done")
+        if (pending.isNotEmpty()) {
+            AaLog.e("TEST23 TLS handshake left unconsumed bytes: ${pending.size}")
+            return false
+        }
+        if (!send(AapMessage.AUTH_COMPLETE, AapMessage.AUTH_COMPLETE.size)) return false
+        authenticated = true
+        AaLog.i("Handshake done; TEST23 AA phase AUTH_COMPLETE protocol=${engine.session.protocol}")
         return true
     }
 
@@ -124,6 +142,15 @@ class AapLink(private val socket: Socket, context: Context) {
         return AapMessage.getShort(head, 4) to payload
     }
 
+    private fun readHandshakePayload(): ByteArray? {
+        val response = readPlain() ?: return null
+        if (response.first != TYPE_ENCAPSULATED_SSL) {
+            AaLog.e("Unexpected message during TLS handshake: ${response.first}")
+            return null
+        }
+        return response.second
+    }
+
     private fun runTasks() {
         while (true) (engine.delegatedTask ?: return).run()
     }
@@ -138,26 +165,18 @@ class AapLink(private val socket: Socket, context: Context) {
         false
     }
 
-    /** [message] with its body encrypted. */
+    /** Only authenticated sessions may send; all callers share ordered TLS writes. */
     fun sendEncrypted(message: AapMessage): Boolean {
-        val encrypted = synchronized(engine) {
-            netBuffer.clear()
-            val plain = ByteBuffer.wrap(message.data, AapMessage.HEADER_SIZE, message.size - AapMessage.HEADER_SIZE)
-            val result = try {
-                engine.wrap(plain, netBuffer)
-            } catch (e: IOException) {
-                AaLog.e("Encrypt failed", e)
-                return false
-            }
-            val out = ByteArray(AapMessage.HEADER_SIZE + result.bytesProduced())
-            netBuffer.flip()
-            netBuffer.get(out, AapMessage.HEADER_SIZE, result.bytesProduced())
-            out
+        if (!authenticated || closed) return false
+        return try {
+            records.writeFrame(message.channel, message.flags.toInt(), message.data,
+                AapMessage.HEADER_SIZE, message.size - AapMessage.HEADER_SIZE)
+            true
+        } catch (e: Exception) {
+            AaLog.e("TEST23 AA encrypt/write failed; invalidating TLS", e)
+            close()
+            false
         }
-        encrypted[0] = message.data[0]
-        encrypted[1] = message.data[1]
-        AapMessage.putShort(encrypted.size - AapMessage.HEADER_SIZE, 2, encrypted)
-        return send(encrypted, encrypted.size)
     }
 
     /**
@@ -167,11 +186,11 @@ class AapLink(private val socket: Socket, context: Context) {
     fun read(): AapMessage? {
         while (true) {
             if (!readFully(header, 4)) return null
-            val channel = header[0].toInt()
-            val flags = header[1].toInt()
+            val channel = header[0].toInt() and 0xff
+            val flags = header[1].toInt() and 0xff
             val length = AapMessage.getShort(header, 2)
             // A fragmented message's first frame carries its total size too.
-            if (flags and 0xff == FLAG_FIRST && !readFully(skip, 4)) return null
+            if ((flags and 0x03) == (FLAG_FIRST and 0x03) && !readFully(skip, 4)) return null
             if (length > body.size) {
                 AaLog.e("Message of $length bytes is too big")
                 return null
@@ -181,18 +200,12 @@ class AapLink(private val socket: Socket, context: Context) {
                 AaLog.w("Unencrypted message on channel $channel, skipped")
                 continue
             }
-            val plain = synchronized(engine) {
-                appBuffer.clear()
-                try {
-                    engine.unwrap(ByteBuffer.wrap(body, 0, length), appBuffer)
-                } catch (e: IOException) {
-                    AaLog.e("Decrypt failed", e)
-                    return null
-                }
-                ByteArray(appBuffer.position()).also {
-                    appBuffer.flip()
-                    appBuffer.get(it)
-                }
+            val plain = try {
+                records.readFrame(body, length)
+            } catch (e: Exception) {
+                AaLog.e("TEST23 AA decrypt/record failed channel=$channel flags=$flags length=$length; invalidating TLS", e)
+                close()
+                return null
             }
             // MEDIA continuation bytes need not contain a type header, and
             // may end with a single byte. Keep all bytes for reassembly.
@@ -216,6 +229,9 @@ class AapLink(private val socket: Socket, context: Context) {
     }
 
     fun close() {
+        closed = true
+        authenticated = false
+        records.invalidate()
         try {
             socket.close()
         } catch (ignored: IOException) {

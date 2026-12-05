@@ -98,3 +98,54 @@ rtp = replace_once(rtp, "                match peer.send_multiple(batch) {", """
                 match result {""")
 rtp_path.write_text(rtp)
 print("TEST21: first successful local MainHighAudio UDP submission instrumentation applied")
+
+# TEST23 diagnostics only. Count per-stream local UDP submissions and gaps.
+# No change to codec, RTP header, cipher, timing, socket or send decisions.
+rtp = rtp_path.read_text()
+rtp = replace_once(rtp, "    first_sent: bool,", """    first_sent: bool,
+    stats: BmwRtpStats,""")
+rtp = replace_once(rtp, "            first_sent: false,", """            first_sent: false,
+            stats: BmwRtpStats::default(),""")
+rtp = replace_once(rtp, "        let first_sent = &mut self.first_sent;", """        let first_sent = &mut self.first_sent;
+        let stats = &mut self.stats;""")
+rtp = replace_once(rtp, "                let result = peer.send_multiple(batch);", """                let result = peer.send_multiple(batch);
+                if matches!(stream_type, StreamType::AltAudio | StreamType::MainHighAudio) {
+                    let sent = result.as_ref().map(|n| *n).unwrap_or(0).min(packets_prepared);
+                    stats.observe(stream_type, batch, sent);
+                }""")
+rtp = replace_once(rtp, "impl<E: AudioEncoder> Drop for RtpSessionTx<E> {\n    fn drop(&mut self) {", """impl<E: AudioEncoder> Drop for RtpSessionTx<E> {
+    fn drop(&mut self) {
+        if matches!(self.stream_type, StreamType::AltAudio | StreamType::MainHighAudio) {
+            self.stats.report(self.stream_type, "end");
+        }""")
+rtp += r'''
+#[derive(Default)]
+struct BmwRtpStats {
+    prepared: u64, sent: u64, lost: u64, bytes: u64,
+    max_gap_ms: u64, last_send: Option<std::time::Instant>,
+    last_report: Option<std::time::Instant>,
+}
+impl BmwRtpStats {
+    fn observe(&mut self, stream: StreamType, batch: &[&[u8]], sent: usize) {
+        let now=std::time::Instant::now();
+        self.prepared+=batch.len() as u64;
+        self.sent+=sent as u64;
+        self.lost+=(batch.len()-sent) as u64;
+        self.bytes+=batch.iter().take(sent).map(|p|p.len() as u64).sum::<u64>();
+        if sent>0 {
+            if let Some(prev)=self.last_send { self.max_gap_ms=self.max_gap_ms.max(now.duration_since(prev).as_millis() as u64); }
+            self.last_send=Some(now);
+        }
+        if self.last_report.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(5)) {
+            self.report(stream,"periodic");
+            self.last_report=Some(now);
+        }
+    }
+    fn report(&self, stream: StreamType, reason: &str) {
+        log::info!("BMW TEST 23: RTP statistics stream={} reason={} prepared={} submitted={} not_submitted={} bytes={} max_submission_gap_ms={}",
+            stream as u8,reason,self.prepared,self.sent,self.lost,self.bytes,self.max_gap_ms);
+    }
+}
+'''
+rtp_path.write_text(rtp)
+print("TEST23: per-stream RTP submission counters")

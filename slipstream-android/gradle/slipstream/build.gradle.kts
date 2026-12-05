@@ -50,8 +50,8 @@ android {
         applicationId = "io.github.cfraz89.slipstream"
         minSdk = 33
         targetSdk = 36
-        versionCode = 28
-        versionName = "0.6.1-bmw-test22"
+        versionCode = 29
+        versionName = "0.6.1-bmw-test23"
         ndk.abiFilters += "arm64-v8a"
     }
     buildFeatures {
@@ -64,7 +64,7 @@ android {
         manifest.srcFile(app.resolve("generic/AndroidManifest.xml"))
         kotlin.directories += listOf(app.resolve("src").path, app.resolve("src-generic").path)
         aidl.directories += app.resolve("src-generic").path
-        java.directories += aaProtoOut.path
+        java.directories += listOf(aaProtoOut.path, app.resolve("src-generic-java").path)
         res.directories += app.resolve("generic/res").path
         jniLibs.directories += (rootProject.extra["nativeLibs"] as File).path
     }
