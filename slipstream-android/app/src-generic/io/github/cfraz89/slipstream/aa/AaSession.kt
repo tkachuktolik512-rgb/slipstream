@@ -3,6 +3,8 @@
 package io.github.cfraz89.slipstream.aa
 
 import android.os.SystemClock
+import android.content.Context
+import io.github.cfraz89.slipstream.MediaObservation
 import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -38,6 +40,7 @@ class AaSession(
     private val decoder: VideoDecoder,
     private val geometry: AaGeometry,
     private val audio: ScreenStream?,
+    private val context: Context,
     private val onEnded: () -> Unit,
 ) {
     companion object {
@@ -83,6 +86,7 @@ class AaSession(
                 if (!running) return@Thread
                 protocolReady = true
                 phase = "AUTH_COMPLETE"
+                AaLog.i("TEST23 AA authenticated playerState=${playerState()}")
                 while (running) {
                     val message = link.read() ?: break
                     try {
@@ -101,12 +105,28 @@ class AaSession(
 
     /** The dialler waits for complete cleanup before creating another engine. */
     fun awaitEnd() = finished.await()
+    val isFinished get() = finished.count == 0L
+
+    // Only the playback state is logged; never titles, artists or app names.
+    private fun playerState(): String = when (runCatching { MediaObservation.read(context)?.status }.getOrNull()) {
+        0 -> "STOPPED"
+        1 -> "PLAYING"
+        2 -> "PAUSED"
+        else -> "UNKNOWN"
+    }
 
     fun stop() {
-        // Closing the socket unblocks a pending read or TLS write. Never wait
-        // indefinitely for a failed peer to process a goodbye.
-        if (running && protocolReady && Thread.currentThread() === reader) send(byebye())
+        // Preserve the normal AA goodbye on a user-initiated stop, but do
+        // not block the caller on a dead peer or send it after a TLS failure.
+        val graceful = running && protocolReady
         running = false
+        if (graceful) {
+            val goodbye = Thread({ link.sendEncrypted(byebye()) }, "slipstream-aa-goodbye")
+            goodbye.start()
+            try { goodbye.join(150) } catch (e: InterruptedException) {
+                Thread.currentThread().interrupt()
+            }
+        }
         link.close()
         if (Thread.currentThread() !== reader) {
             try { reader?.join(2000) } catch (e: InterruptedException) {
@@ -231,7 +251,7 @@ class AaSession(
             }
             if (mediaPackets == 0L) {
                 phase = "PCM_RECEIVED"
-                AaLog.i("TEST23 AA phase FIRST_PCM")
+                AaLog.i("TEST23 AA phase FIRST_PCM playerState=${playerState()}")
             }
             mediaPackets++
             mediaBytes += size.toLong()
@@ -345,7 +365,7 @@ class AaSession(
                         Control.AudioFocusNotification.newBuilder().setFocusState(state).build(),
                     ),
                 )
-                AaLog.i("TEST23 AA focus response=$state sent=$sent")
+                AaLog.i("TEST23 AA focus response=$state sent=$sent playerState=${playerState()}")
             }
         }
     }

@@ -51,6 +51,9 @@ object AndroidAuto {
     @Volatile private var generation = 0L
     private fun current(generation: Long) = running && this.generation == generation
     private var dialler: Thread? = null
+    // If a manual mode switch timed out waiting for cleanup, the next
+    // generation must wait before it can touch the shared PCM bridge.
+    private var previousSession: AaSession? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var wifiLock: WifiManager.WifiLock? = null
     private var geometry: AaGeometry? = null
@@ -105,7 +108,8 @@ object AndroidAuto {
             .createWifiLock(WifiManager.WIFI_MODE_FULL_HIGH_PERF, "slipstream:androidauto").also { it.acquire() }
         running = true
         val owner = ScreenStream.current
-        dialler = Thread({ dial(app, g, target, gen, owner) }, "slipstream-aa-dial").apply { start() }
+        val prior = previousSession
+        dialler = Thread({ dial(app, g, target, gen, owner, prior) }, "slipstream-aa-dial").apply { start() }
         AaLog.i("Asking for ${g.frameWidth}x${g.frameHeight}, margins ${g.marginWidth}x${g.marginHeight}, ${g.density}dpi")
         return Runnable { close(gen) }
     }
@@ -117,14 +121,18 @@ object AndroidAuto {
         generation++
         dialler?.interrupt()
         dialler = null
-        sessionRef.getAndSet(null)?.stop()
+        sessionRef.getAndSet(null)?.let { old ->
+            previousSession = old
+            old.stop()
+            if (old.isFinished) previousSession = null
+        }
         wakeLock?.release()
         wakeLock = null
         wifiLock?.release()
         wifiLock = null
     }
 
-    private fun dial(context: Context, g: AaGeometry, initial: Surface, gen: Long, owner: ScreenStream?) {
+    private fun dial(context: Context, g: AaGeometry, initial: Surface, gen: Long, owner: ScreenStream?, prior: AaSession?) {
         var target = initial
         var noticeShown = false
         var tries = 0
@@ -132,6 +140,7 @@ object AndroidAuto {
         var failures = 0
         var replaceSurface = false
         try {
+            prior?.awaitEnd()
             while (current(gen)) {
                 if (connectedBefore && failures >= MAX_RECOVERY_ATTEMPTS) {
                     AaLog.w("TEST23 AA recovery exhausted; CarPlay retained; reopen AA or restart its head unit server")
@@ -148,7 +157,7 @@ object AndroidAuto {
                     if (noticeShown || replaceSurface) {
                         // A released decoder may still hold its old producer surface.
                         // Replace only the inner AA surface, not the CarPlay encoder.
-                        target = owner?.newInputSurface() ?: throw IOException("AA relay surface unavailable")
+                        target = freshSurface(gen, owner) ?: throw IOException("AA relay surface unavailable")
                         noticeShown = false
                         replaceSurface = false
                     }
@@ -236,15 +245,22 @@ object AndroidAuto {
     }
 
     @Synchronized
+    private fun freshSurface(gen: Long, owner: ScreenStream?): Surface? {
+        if (!current(gen) || ScreenStream.current !== owner) return null
+        return owner?.newInputSurface()
+    }
+
+    @Synchronized
     private fun start(context: Context, socket: Socket, g: AaGeometry, target: Surface, gen: Long, owner: ScreenStream?): AaSession? {
         if (!current(gen)) {
             socket.close()
             return null
         }
+        previousSession = null
         val decoder = VideoDecoder(target, g.frameWidth, g.frameHeight)
         lateinit var started: AaSession
         // A stale callback cannot clear a newer session.
-        started = AaSession(AapLink(socket, context), decoder, g, owner) {
+        started = AaSession(AapLink(socket, context), decoder, g, owner, context) {
             sessionRef.compareAndSet(started, null)
         }
         owner?.crop(contentWidth.toFloat() / g.frameWidth, contentHeight.toFloat() / g.frameHeight)

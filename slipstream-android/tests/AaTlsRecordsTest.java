@@ -103,6 +103,33 @@ public class AaTlsRecordsTest {
         new AaTlsRecords(next[0],fresh).writeFrame(4,11,new byte[]{7,23},0,2);
         check(Arrays.equals(new byte[]{7,23},read(new DataInputStream(new ByteArrayInputStream(fresh.toByteArray())),
             new AaTlsRecords(next[1],OutputStream.nullOutputStream()))),"fresh TLS session failed");
-        System.out.println("TEST23 JSSE: 2000 concurrent messages, complete multi-record frame, truncated-record rejection, fresh TLS session OK");
+        // Prove the old ordering failure with actual TLS, not a guessed error.
+        SSLEngine[] order=pair(c);
+        ByteArrayOutputStream orderWire=new ByteArrayOutputStream();
+        AaTlsRecords orderSender=new AaTlsRecords(order[0],orderWire);
+        orderSender.writeFrame(4,11,new byte[]{1,1},0,2);
+        int firstEnd=orderWire.size();
+        orderSender.writeFrame(3,11,new byte[]{2,2},0,2);
+        byte[] ordered=orderWire.toByteArray();
+        boolean rejected=false;
+        try {
+            read(new DataInputStream(new ByteArrayInputStream(ordered,firstEnd,ordered.length-firstEnd)),
+                new AaTlsRecords(order[1],OutputStream.nullOutputStream()));
+        } catch(SSLException e) {
+            rejected=true;
+            System.out.println("TEST23 JSSE: intentionally reversed TLS record rejected: "+e.getClass().getSimpleName());
+        }
+        check(rejected,"out-of-order TLS record unexpectedly accepted");
+        SSLEngine[] broken=pair(c);
+        AaTlsRecords brokenWriter=new AaTlsRecords(broken[0],new OutputStream(){
+            @Override public void write(int b) throws IOException {throw new IOException("injected write failure");}
+        });
+        for(int i=0;i<2;i++){
+            boolean failed=false;
+            try {brokenWriter.writeFrame(4,11,new byte[]{1,2},0,2);}
+            catch(IOException e){failed=true;}
+            check(failed,"failed transport reused");
+        }
+        System.out.println("TEST23 JSSE: 2000 concurrent messages, complete multi-record frame, truncated-record rejection, reversed-record rejection, write failure, fresh TLS session OK");
     }
 }

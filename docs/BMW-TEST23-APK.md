@@ -30,9 +30,11 @@ Changes:
   renegotiation. After exhaustion user may reopen AA/restart HUS; cannot force
   external Android Auto server to reset via supported API. Initial missing
   server still polled. Playback remains subject to Android Auto/player focus
-  requests; no blind PLAY key, no forced playback. Focus response is logged.
-  Manual exit closes transport; no best-effort bye on external stop to avoid
-  blocking a failed link. Actual external server recovery remains unverified.
+  requests; no blind PLAY key, no forced playback. Focus response and permitted
+  local player state (only playing/paused/stopped/unknown) are logged.
+  Manual exit attempts a bounded goodbye; failed TLS closes directly. A new
+  generation waits for any old cleanup even if manual stop's join timed out.
+  Actual external server recovery remains unverified.
 - Stale key callbacks bound to old session, existing key mapping unchanged.
 - PCM counters report overflow/underrun, queue/peak depth, discarded and
   injected silence frames, max accepted PCM interval. Existing queue sizes,
@@ -40,7 +42,8 @@ Changes:
 - RTP counters separate 101/102: prepared/submitted/not submitted/bytes and
   max submission gap. These are local UDP counters, not receiver ACK.
 - Real JSSE host regression: concurrent writers, multi-record input, truncated
-  record invalidation and fresh session; Rust regression includes existing
+  record invalidation, deliberately reversed-record rejection, write-failure
+  invalidation and fresh session; Rust regression includes existing
   68 cases and new PCM counter test. Android AA server not available in CI.
 - Preserve SETUP, initial RECORD, absent RECORD2, 44.1k stereo AAC-LC,
   latency=100, stream IDs, cipher, metadata, steering mapping, CarPlay video
