@@ -15,7 +15,7 @@ use catplay_carplay::{
     audio::{AudioRecorder,AudioSinkBox},
     carplay_tx::{AirPlayTransmitter,AirPlayTransmitterBootstrap,AirPlayTransmitterProxy},
     msg::{AudioFormat,AudioType,Display,InfoMessageResponse,InitialSetupResponse,Setup,
-        SetupResponse,StreamDescription,StreamDescriptionResponseAudio,StreamDescriptionResponseScreen,StreamType},
+        SetupResponse,StreamDescription,StreamDescriptionResponseAudio,StreamDescriptionResponseScreen,StreamType,TeardownPayload},
     rtsp_frame::{HttpStatus,RtspResponse,RtspResult},
     rtsp_transport::{AirPlayTransportCodec,RtspFrame},
     screen::tx::ScreenTransmitSink,
@@ -78,6 +78,12 @@ fn respond(s:&mut TcpStream,codec:&mut AirPlayTransportCodec,resp:RtspResponse) 
     s.set_nonblocking(true).unwrap();
 }
 fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
+    spawn_peer_variant(reject,reject_record,with_alt,false,false)
+}
+
+/// TEST19B independently varies the remote response and AltAudio lifetime.
+/// These are synthetic receiver cases, not captures of BMW firmware.
+fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:bool, silent_setup:bool)->Peer {
     let control=tcp(); let screen=tcp(); let events=tcp();
     let data=udp(); let alt_data=udp(); let audio_control=udp(); let timing=udp(); let keepalive=udp();
     let address=control.local_addr().unwrap();
@@ -99,7 +105,7 @@ fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
             }
             if let Ok((n,_))=data.recv_from(&mut buf) {
                 // A recorder must not release any samples before RECORD #2.
-                assert!(!reject && !reject_record && stats.records.load(Ordering::Acquire)==2,"premature RTP");
+                assert!(!reject && !reject_record && !silent_setup && stats.records.load(Ordering::Acquire)==2,"premature RTP");
                 let mut packet=buf[..n].to_vec();
                 use catplay_carplay::rtp::{AsRtpPacket,RtpCipher};
                 let mut cipher=RtpCipher::None;
@@ -172,7 +178,7 @@ fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
                                         }
                                         if with_alt {
                                             assert_eq!(stats.alt_setups.load(Ordering::Acquire),1);
-                                            assert_eq!(stats.alt_teardowns.load(Ordering::Acquire),1,"AltAudio must be torn down before 102 SETUP");
+                                            assert_eq!(stats.alt_teardowns.load(Ordering::Acquire),usize::from(!keep_alt),"unexpected AltAudio lifetime before 102 SETUP");
                                         }
                                         assert_eq!(stats.records.load(Ordering::Acquire),1);
                                         assert!(stats.screen_bytes.load(Ordering::Acquire)>128,"no screen transport before audio");
@@ -181,6 +187,7 @@ fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
                                         assert_eq!(a.audio_format,AudioFormat::AAC_LC_44100_STEREO);
                                         assert!(a.control_port.is_some_and(|p|p!=0));
                                         assert_eq!(stats.audio_setups.fetch_add(1,Ordering::AcqRel),0);
+                                        if silent_setup { continue; } // Deliberately never answer stream 102.
                                         if reject {
                                             response=RtspResponse::new(req.cseq,HttpStatus::from_code(500));
                                         } else {
@@ -199,7 +206,7 @@ fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
                                 let old=stats.records.fetch_add(1,Ordering::AcqRel);
                                 assert!(old<2);
                                 if old==1 {
-                                    assert!(pending.is_none() && !reject);
+                                    assert!(pending.is_none() && !reject && !silent_setup);
                                     if reject_record {response=RtspResponse::new(req.cseq,HttpStatus::from_code(500));}
                                 }
                             }
@@ -212,8 +219,10 @@ fn spawn_peer(reject:bool, reject_record:bool, with_alt:bool)->Peer {
                                 stats.mode_commands.fetch_add(1,Ordering::AcqRel);
                             }
                             ("TEARDOWN",_)=>{
-                                if with_alt && stats.audio_setups.load(Ordering::Acquire)==0 {
-                                    assert_eq!(stats.alt_teardowns.fetch_add(1,Ordering::AcqRel),0);
+                                let body:TeardownPayload=req.get_plist().unwrap();
+                                if body.streams.iter().any(|st|st.stream_type==StreamType::AltAudio) {
+                                    assert!(with_alt);
+                                    stats.alt_teardowns.fetch_add(1,Ordering::AcqRel);
                                 }
                             },
                             _=>panic!("unexpected {} {}",req.method.as_ref(),req.url.as_ref()),
@@ -391,10 +400,29 @@ async fn bmw_test16_real_proxy_rejected_record2() {
 
 #[tokio::test]
 async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
+    runtime_worker_case(false,false,false).await;
+}
+
+#[tokio::test]
+async fn bmw19b_retained_alt_and_real_pcm() {
+    runtime_worker_case(true,false,false).await;
+}
+
+#[tokio::test]
+async fn bmw19b_retained_alt_rejected_setup_no_media() {
+    runtime_worker_case(true,true,false).await;
+}
+
+#[tokio::test]
+async fn bmw19b_retained_alt_unanswered_setup_no_media() {
+    runtime_worker_case(true,false,true).await;
+}
+
+async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
     tokio::time::timeout(Duration::from_secs(20),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
         use crate::bmw_media_output::{Output,Recorder};
-        let mut peer=spawn_peer(false,false,true);
+        let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup);
         let s=&peer.observed;
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
             homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
@@ -427,7 +455,10 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
             ResourceManager::accessory_owned(ResourceConstraint::UserInitiated,ResourceConstraint::Anytime));
         let next=crate::bmw_resource_lab::candidate(&current,true,true,true,true).unwrap();
         tx.assert_modes(next.serialize_to_state()).await.unwrap();
-        alt_stop.cancel();drop(alt);tx.drain_teardown_queue().await.unwrap();
+        let mut alt=Some(alt);
+        if !keep_alt {
+            alt_stop.cancel();drop(alt.take());tx.drain_teardown_queue().await.unwrap();
+        }
         let output=Arc::new(Output::default());
         let source=output.clone();
         let feed=tokio::spawn(async move {
@@ -448,15 +479,35 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
         output.granted.cancel();
         // Exercise the TEST18 observation path before the existing laboratory-only
         // output regression. The diagnostic must neither open 102 nor release PCM.
-        crate::bmw_media_output::observe_after_teardown(
-            tx.clone(),output.clone(),Duration::from_secs(1),
-        ).await.unwrap();
-        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),1);
+        if !keep_alt {
+            crate::bmw_media_output::observe_after_teardown(
+                tx.clone(),output.clone(),Duration::from_secs(1),
+            ).await.unwrap();
+        }
+        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),usize::from(!keep_alt));
         assert_eq!(s.audio_setups.load(Ordering::Acquire),0);
         assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
         assert_eq!(s.records.load(Ordering::Acquire),1);
         assert!(!output.started.load(Ordering::Acquire));
         let mut worker=tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()));
+        if reject || silent_setup {
+            let result=tokio::time::timeout(Duration::from_secs(10),&mut worker).await
+                .expect("worker failed to terminate on SETUP failure").unwrap();
+            assert!(result.is_err());
+            assert!(output.stop.is_cancelled());
+            feed.await.unwrap();
+            assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+            assert_eq!(s.records.load(Ordering::Acquire),1);
+            assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
+            assert_eq!(s.alt_teardowns.load(Ordering::Acquire),0);
+            assert!(!output.started.load(Ordering::Acquire));
+            assert_eq!(output.bridge.status(),crate::media_audio::UNAVAILABLE);
+            println!("TEST19B failed SETUP: one request, no second RECORD, no RTP, AltAudio retained; silent={silent_setup}");
+            s.stop.store(true,Ordering::Release);
+            peer.worker.take().unwrap().join().unwrap();
+            alt_stop.cancel();drop(alt.take());drop(screen);drop(tx);
+            return;
+        }
         // The fixture deliberately delays SETUP by 2.7 s; 86 AAC frames
         // require another ~2 s at 44.1 kHz. Do not charge negotiation
         // against the RTP capture deadline. Keep production timeouts intact.
@@ -474,18 +525,21 @@ async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
         output.stop.cancel();
         worker.await.unwrap().unwrap();feed.await.unwrap();
         assert_eq!(s.alt_setups.load(Ordering::Acquire),1);
-        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),1);
+        assert_eq!(s.alt_teardowns.load(Ordering::Acquire),usize::from(!keep_alt));
         assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
         assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
         assert_eq!(s.records.load(Ordering::Acquire),2);
         let captured=s.received_aac.lock().unwrap();
-        if let Some(path)=std::env::var_os("BMW_TEST17B_AAC_FILE"){
-            std::fs::write(path,&*captured).unwrap();
+        if !keep_alt {
+            if let Some(path)=std::env::var_os("BMW_TEST17B_AAC_FILE"){
+                std::fs::write(path,&*captured).unwrap();
+            }
         }
-        println!("TEST17B actual output worker: AltAudio teardown, second RECORD, 86 AAC units");
+        println!("TEST19B actual output worker: keep_alt={keep_alt}, second RECORD, 86 AAC units");
         drop(captured);drop(screen);
         s.stop.store(true,Ordering::Release);
         peer.worker.take().unwrap().join().unwrap();
+        alt_stop.cancel();drop(alt.take());
         drop(tx);
     }).await.unwrap();
 }
