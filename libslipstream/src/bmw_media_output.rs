@@ -1,5 +1,5 @@
-//! TEST17B: per-session PCM bridge and bounded, manually requested media trial.
-//! This does not establish BMW firmware compatibility. No automatic 102 SETUP.
+//! TEST22: automatic one-shot media activation after the TEST21 readiness gates.
+//! No fixed playback deadline; preserve stop and receiver ownership guards.
 use std::{sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
 use catplay_carplay::{audio::{AudioRecorder,AudioSinkBox},
     carplay_tx::{AirPlayTransmitter,AirPlayTransmitterProxyRef},
@@ -31,6 +31,24 @@ impl Output {
     }
     pub fn fresh(&self)->bool {
         !self.stop.is_cancelled() && self.ready.lock().is_ok_and(|r|fresh(r.video)&&fresh(r.pcm))
+    }
+    // Only the production command loop calls this after checking resources.
+    // A session can open 102 at most once, even after a later failure.
+    pub(crate) fn take_auto_request(&self)->bool {
+        if let Ok(mut r)=self.ready.lock() {
+            if !self.stop.is_cancelled() && !r.consumed && fresh(r.video) && fresh(r.pcm) {
+                r.consumed=true;
+                return true;
+            }
+        }
+        false
+    }
+    // Before the gate opens, require fresh PCM as in TEST21. Afterward,
+    // a paused source is not a network failure: the bridge emits silence.
+    // The video freshness and ownership guards still apply.
+    pub(crate) fn healthy(&self)->bool {
+        !self.stop.is_cancelled() && self.ready.lock().is_ok_and(|r|
+            fresh(r.video) && (self.started.load(Ordering::Acquire) || fresh(r.pcm)))
     }
     pub fn request(&self)->bool {
         if self.stop.is_cancelled(){return false;}
@@ -163,7 +181,12 @@ pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Outpu
     }
     gate.cancel();
     output.started.store(true,Ordering::Release);
-    tokio::select!{_=output.stop.cancelled()=>{},_=tokio::time::sleep(Duration::from_secs(30))=>{}}
+    tracing::info!("BMW TEST 22: continuous media; no fixed playback deadline");
+    tokio::select! {
+        biased;
+        _=output.stop.cancelled()=>{},
+        err=tx.closed()=>return Err(eyre!("media transmitter closed: {err:?}")),
+    }
     output.stop.cancel();
     drop(audio);
     Ok(())
@@ -181,6 +204,35 @@ mod tests{
         assert_eq!(o.bridge.status(),crate::media_audio::UNAVAILABLE);
         o.flush();assert!(!o.fresh());
         o.stop.cancel();assert!(!o.request());
+    }
+    #[test]
+    fn bmw22_automatic_request_requires_fresh_video_and_pcm_once(){
+        let o=Output::default();
+        assert!(!o.take_auto_request());
+        o.video_ready();
+        assert!(!o.take_auto_request());
+        assert!(!o.observe_pcm(&[0;4]));
+        assert!(o.take_auto_request());
+        assert!(!o.take_auto_request());
+        o.flush();
+        assert!(!o.healthy());
+        o.stop.cancel();
+        assert!(!o.take_auto_request());
+    }
+    #[test]
+    fn bmw22_pause_allowed_only_after_gate_with_live_video(){
+        let o=Output::default();
+        o.video_ready();o.observe_pcm(&[0;4]);
+        assert!(o.healthy());
+        o.flush();
+        assert!(!o.healthy());
+        o.started.store(true,Ordering::Release);
+        assert!(o.healthy());
+        o.ready.lock().unwrap().video=None;
+        assert!(!o.healthy());
+        o.video_ready();
+        o.stop.cancel();
+        assert!(!o.healthy());
     }
     #[tokio::test]
     async fn bmw17b_recorder_gated(){

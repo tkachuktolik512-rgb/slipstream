@@ -497,7 +497,7 @@ pub async fn run_video_stream(
     tx.record().await?;
     tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 10)");
     let stream_started = std::time::Instant::now();
-    // TEST19C: preserve AltAudio for the entire manually authorized media trial.
+    // TEST22: preserve AltAudio for the entire automatically authorized media session.
     // The local bench verifies the sender, not BMW firmware compatibility.
     let media_trial = media_output.clone();
     let media_tx = tx.clone();
@@ -518,14 +518,14 @@ pub async fn run_video_stream(
         }
         if !output.fresh() { return; }
         if _retained_alt.is_none() {
-            tracing::warn!("BMW TEST 21: no accepted AltAudio; stop without media SETUP");
+            tracing::warn!("BMW TEST 22: no accepted AltAudio; stop without media SETUP");
             return;
         }
-        tracing::info!("BMW TEST 21: retaining AltAudio during one manual MainHighAudio trial");
+        tracing::info!("BMW TEST 22: retaining AltAudio during automatic one-shot MainHighAudio");
         if let Err(err) = crate::bmw_media_output::run(media_tx, output.clone()).await {
-            tracing::warn!(?err, "BMW TEST 21: media trial failed; stop session, no retry");
+            tracing::warn!(?err, "BMW TEST 22: media failed; stop session, no retry");
         } else {
-            tracing::info!("BMW TEST 21: bounded media trial ended; no retry");
+            tracing::info!("BMW TEST 22: media stopped; no retry");
         }
     }));
     let media_cancel = media_output.as_ref().map(|o| o.stop.clone()).unwrap_or_default();
@@ -540,7 +540,7 @@ pub async fn run_video_stream(
     let mut frames_at_last_heartbeat: u64 = 0;
     let mut last_audio_observation = std::time::Instant::now();
     if legacy_bmw {
-        tracing::info!("BMW TEST 21: MainHighAudio requires manual authorization and retained AltAudio");
+        tracing::info!("BMW TEST 22: automatic MainHighAudio after stable video, fresh PCM and resource readiness");
     }
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 
@@ -684,7 +684,7 @@ pub async fn run_video_stream(
                 metadata_allowed.cancel();
                 tracing::info!("BMW TEST 13B: metadata gate open after stable video and mode acknowledgment");
             }
-            if stream_started.elapsed() >= Duration::from_secs(30) && metadata_allowed.is_cancelled()
+            if alt_was_open && audio_ready.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(30) && metadata_allowed.is_cancelled()
                 && mode_ack.is_cancelled() && tunnel_observer.is_cancelled() && dropped_full == 0 {
                 if let Some(output) = &media_output { output.video_ready(); }
             }
@@ -857,15 +857,16 @@ async fn handle_accessory_commands(
             }
             _ = tick.tick(), if media_output.is_some() => {
                 let output = media_output.as_ref().unwrap();
-                if claimed && (!bmw17b_modes_valid(&modes) || !output.fresh()) {
+                if claimed && (!bmw17b_modes_valid(&modes) || !output.healthy()) {
                     tracing::warn!("BMW TEST 17B: ownership or fresh media/video lost; stop");
                     output.stop.cancel();return;
                 }
-                if !claimed && output.take_request() {
-                    let Some(next) = bmw17b_resource_candidate(&modes) else {
-                        tracing::warn!(?modes, "BMW TEST 17B: denied by current resource constraints");
-                        output.stop.cancel();return;
-                    };
+                // Do not claim or consume the one attempt while the receiver's
+                // current resource constraints prevent media ownership.
+                if !claimed {
+                    let Some(next) = bmw17b_resource_candidate(&modes) else { continue; };
+                    if !output.take_auto_request() { continue; }
+                    tracing::info!("BMW TEST 22: automatic media request accepted locally");
                     let state = next.serialize_to_state();
                     let command = Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
                     match tx.send_command_noresp(&command, Duration::from_secs(2)) {

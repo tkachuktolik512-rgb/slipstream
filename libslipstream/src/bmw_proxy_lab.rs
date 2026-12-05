@@ -98,7 +98,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
         let mut input=BytesMut::new();
         let mut pending:Option<(Instant,RtspResponse)>=None;
         let mut buf=[0u8;65536];
-        while !stats.stop.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(25) {
+        while !stats.stop.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(65) {
             accept(&control,&mut cs); accept(&screen,&mut ss); accept(&events,&mut es);
             if let Some(s)=ss.as_mut() {
                 if let Ok(n)=s.read(&mut buf) {
@@ -417,56 +417,61 @@ async fn bmw_test16_real_proxy_rejected_record2() {
 
 #[tokio::test]
 async fn bmw17b_runtime_worker_alt_teardown_then_real_pcm() {
-    runtime_worker_case(false,false,false,false,true).await;
+    runtime_worker_case(false,false,false,false,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_and_real_pcm() {
-    runtime_worker_case(true,false,false,false,true).await;
+    runtime_worker_case(true,false,false,false,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_rejected_setup_no_media() {
-    runtime_worker_case(true,true,false,false,true).await;
+    runtime_worker_case(true,true,false,false,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw19b_retained_alt_unanswered_setup_no_media() {
-    runtime_worker_case(true,false,true,false,true).await;
+    runtime_worker_case(true,false,true,false,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw20_feedback_timeout_does_not_cancel_delayed_setup() {
-    runtime_worker_case(true,false,false,true,true).await;
+    runtime_worker_case(true,false,false,true,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw20_both_unanswered_wait_for_setup_deadline() {
-    runtime_worker_case(true,false,true,true,true).await;
+    runtime_worker_case(true,false,true,true,true,false).await;
 }
 
 #[tokio::test]
 async fn bmw21_one_record_then_media_setup_and_real_rtp() {
-    runtime_worker_case(true,false,false,false,false).await;
+    runtime_worker_case(true,false,false,false,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw21_rejected_setup_never_releases_rtp() {
-    runtime_worker_case(true,true,false,false,false).await;
+    runtime_worker_case(true,true,false,false,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw21_unanswered_setup_never_releases_rtp() {
-    runtime_worker_case(true,false,true,true,false).await;
+    runtime_worker_case(true,false,true,true,false,false).await;
 }
 
 #[tokio::test]
 async fn bmw21_delayed_setup_missing_feedback_one_record() {
-    runtime_worker_case(true,false,false,true,false).await;
+    runtime_worker_case(true,false,false,true,false,false).await;
 }
 
-async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool) {
-    tokio::time::timeout(Duration::from_secs(20),async {
+#[tokio::test]
+async fn bmw22_auto_continuous_beyond_old_deadline(){
+    runtime_worker_case(true,false,false,false,false,true).await;
+}
+
+async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool,continuous:bool) {
+    tokio::time::timeout(Duration::from_secs(if continuous {55} else {20}),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
         use crate::bmw_media_output::Output;
         let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback,second_record);
@@ -526,7 +531,12 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
             }
         });
         wait_for("TEST17B fresh synthetic PCM and video",Duration::from_secs(4),||output.fresh()).await;
-        assert!(output.request());assert!(output.take_request());
+        if continuous {
+            assert!(output.take_auto_request());
+            assert!(!output.take_auto_request());
+        } else {
+            assert!(output.request());assert!(output.take_request());
+        }
         output.granted.cancel();
         // Exercise the TEST18 observation path before the existing laboratory-only
         // output regression. The diagnostic must neither open 102 nor release PCM.
@@ -586,6 +596,21 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
             _=wait_for("TEST17B 86 AAC RTP packets after gate",Duration::from_secs(4),
                 ||s.audio_packets.load(Ordering::Acquire)>=86)=>{},
         }
+        if continuous {
+            let packets=s.audio_packets.load(Ordering::Acquire);
+            // Real elapsed time, not mocked clock. The previous 30 s timer
+            // would terminate the worker before this interval completed.
+            tokio::select! {
+                result=&mut worker=>panic!("TEST22 worker stopped before extended observation: {result:?}"),
+                _=tokio::time::sleep(Duration::from_secs(32))=>{},
+            }
+            assert!(!output.stop.is_cancelled());
+            assert!(output.healthy());
+            assert!(s.audio_packets.load(Ordering::Acquire)>packets+1000,"continuous RTP stalled");
+            assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
+            assert_eq!(s.records.load(Ordering::Acquire),1);
+            println!("TEST22 continuous: survived old 30-second limit; received {} RTP packets",s.audio_packets.load(Ordering::Acquire));
+        }
         output.stop.cancel();
         worker.await.unwrap().unwrap();feed.await.unwrap();
         assert_eq!(s.alt_setups.load(Ordering::Acquire),1);
@@ -600,7 +625,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         }
         assert_eq!(s.records.load(Ordering::Acquire),if second_record {2} else {1});
         let captured=s.received_aac.lock().unwrap();
-        if !second_record && !silent_feedback {
+        if !second_record && !silent_feedback && !continuous {
             if let Some(path)=std::env::var_os("BMW_TEST21_AAC_FILE"){
                 std::fs::write(path,&*captured).unwrap();
             }
