@@ -256,7 +256,7 @@ fn panel_view(
 
 // TEST 07: synthetic silence for diagnostic audio negotiation. No microphone or
 // Android audio capture: test whether the accessory requires RTP alongside video.
-struct BmwTestSilence {
+pub(crate) struct BmwTestSilence {
     sink: Option<std::sync::Arc<std::sync::Mutex<AudioSinkBox<i16>>>>,
     worker: Option<tokio::task::JoinHandle<()>>,
     samples_per_tick: usize,
@@ -265,7 +265,7 @@ struct BmwTestSilence {
 }
 
 impl BmwTestSilence {
-    fn new(samples_per_tick: usize, ready: CancellationToken, stopped: CancellationToken) -> Self {
+    pub(crate) fn new(samples_per_tick: usize, ready: CancellationToken, stopped: CancellationToken) -> Self {
         Self { sink: None, worker: None, samples_per_tick, ready, stopped }
     }
 }
@@ -497,17 +497,16 @@ pub async fn run_video_stream(
     tx.record().await?;
     tracing::info!(elapsed = ?record_started.elapsed(), "RECORD sent, streaming video (BMW TEST 10)");
     let stream_started = std::time::Instant::now();
-    // Only after a manual, permitted modesChanged acknowledged by the receiver
-    // will the worker close AltAudio. TEST18 observes without opening a replacement.
+    // TEST19C: preserve AltAudio for the entire manually authorized media trial.
+    // The local bench verifies the sender, not BMW firmware compatibility.
     let media_trial = media_output.clone();
     let media_tx = tx.clone();
-    let media_alt_stop = audio_stopped.clone();
     let media_alt_guard = _audio_guard.take();
     let alt_was_open = media_alt_guard.is_some();
     let _media_worker = abort_on_drop(tokio::spawn(async move {
+        // Keep the accepted AltAudio guard alive until the media worker exits.
+        let _retained_alt = media_alt_guard;
         let Some(output) = media_trial else {
-            // Preserve the previous AltAudio lifetime on noneligible sessions.
-            let _guard = media_alt_guard;
             std::future::pending::<()>().await;
             return;
         };
@@ -518,22 +517,15 @@ pub async fn run_video_stream(
             _ = output.granted.cancelled() => {}
         }
         if !output.fresh() { return; }
-        media_alt_stop.cancel();
-        drop(media_alt_guard);
-        match tokio::time::timeout(Duration::from_secs(3), media_tx.drain_teardown_queue()).await {
-            Ok(Ok(())) => tracing::info!("BMW TEST 17B: AltAudio teardown drained"),
-            result => {
-                tracing::warn!(?result, "BMW TEST 17B: AltAudio teardown not confirmed; stop");
-                return;
-            }
+        if _retained_alt.is_none() {
+            tracing::warn!("BMW TEST 19C: no accepted AltAudio; stop without media SETUP");
+            return;
         }
-        // TEST18: isolate teardown from opening 102. Do not send media on this vehicle trial.
-        if let Err(err) = crate::bmw_media_output::observe_after_teardown(
-            media_tx, output.clone(), Duration::from_secs(10),
-        ).await {
-            tracing::warn!(?err, "BMW TEST 18: observation failed; stop session, no retry");
+        tracing::info!("BMW TEST 19C: retaining AltAudio during one manual MainHighAudio trial");
+        if let Err(err) = crate::bmw_media_output::run(media_tx, output.clone()).await {
+            tracing::warn!(?err, "BMW TEST 19C: media trial failed; stop session, no retry");
         } else {
-            tracing::info!("BMW TEST 18: planned session stop after observation, no retry");
+            tracing::info!("BMW TEST 19C: bounded media trial ended; no retry");
         }
     }));
     let media_cancel = media_output.as_ref().map(|o| o.stop.clone()).unwrap_or_default();
@@ -548,7 +540,7 @@ pub async fn run_video_stream(
     let mut frames_at_last_heartbeat: u64 = 0;
     let mut last_audio_observation = std::time::Instant::now();
     if legacy_bmw {
-        tracing::info!("BMW TEST 12D: passive audio observation only; MainHighAudio disabled");
+        tracing::info!("BMW TEST 19C: MainHighAudio requires manual authorization and retained AltAudio");
     }
     const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(1);
 

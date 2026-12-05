@@ -32,6 +32,7 @@ struct Observed {
     audio_setups:AtomicUsize,
     alt_setups:AtomicUsize,
     alt_teardowns:AtomicUsize,
+    alt_packets:AtomicUsize,
     pending_feedback:AtomicUsize,
     audio_bytes:AtomicUsize,
     audio_packets:AtomicUsize,
@@ -102,6 +103,9 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                 if let Ok(n)=s.read(&mut buf) {
                     stats.screen_bytes.fetch_add(n,Ordering::AcqRel);
                 }
+            }
+            if let Ok((n,_))=alt_data.recv_from(&mut buf) {
+                if n>0 { stats.alt_packets.fetch_add(1,Ordering::AcqRel); }
             }
             if let Ok((n,_))=data.recv_from(&mut buf) {
                 // A recorder must not release any samples before RECORD #2.
@@ -421,7 +425,7 @@ async fn bmw19b_retained_alt_unanswered_setup_no_media() {
 async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
     tokio::time::timeout(Duration::from_secs(20),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
-        use crate::bmw_media_output::{Output,Recorder};
+        use crate::bmw_media_output::Output;
         let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup);
         let s=&peer.observed;
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
@@ -435,7 +439,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
         let alt_stop=CancellationToken::new();
         let alt=tx.setup_audio(Duration::from_millis(100),StreamType::AltAudio,
             AudioFormat::AAC_ELD_44100_STEREO,AudioType::Default,None,
-            Box::new(Recorder::new(Arc::new(crate::media_audio::MediaAudio::default()),alt_gate.clone(),alt_stop.clone()))).await.unwrap();
+            Box::new(crate::airplay::BmwTestSilence::new(882,alt_gate.clone(),alt_stop.clone()))).await.unwrap();
         tx.record().await.unwrap();
         let h264=[
             0,0,0,1,0x67,0x42,0xc0,0x0a,0xdc,0x96,0xc0,0x44,0,0,3,0,4,0,0,3,0,0x0a,0x3c,0x48,0x9e,
@@ -451,6 +455,10 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
             header_buf:BytesMut::new(),chacha_tag_buf:BytesMut::new(),
         }).await.is_ok());
         wait_for("TEST17B screen transport",Duration::from_secs(4),||s.screen_bytes.load(Ordering::Acquire)>256).await;
+        // The real live AltAudio silence source, rather than a permanently gated dummy.
+        alt_gate.cancel();
+        wait_for("TEST19C active AltAudio RTP",Duration::from_secs(4),||s.alt_packets.load(Ordering::Acquire)>0).await;
+        let alt_before_media=s.alt_packets.load(Ordering::Acquire);
         let current=ResourceController::new(ResourceManager::controller_owned(),
             ResourceManager::accessory_owned(ResourceConstraint::UserInitiated,ResourceConstraint::Anytime));
         let next=crate::bmw_resource_lab::candidate(&current,true,true,true,true).unwrap();
@@ -500,6 +508,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
             assert_eq!(s.records.load(Ordering::Acquire),1);
             assert_eq!(s.audio_packets.load(Ordering::Acquire),0);
             assert_eq!(s.alt_teardowns.load(Ordering::Acquire),0);
+            assert!(s.alt_packets.load(Ordering::Acquire)>alt_before_media,"AltAudio did not remain active during failed SETUP");
             assert!(!output.started.load(Ordering::Acquire));
             assert_eq!(output.bridge.status(),crate::media_audio::UNAVAILABLE);
             println!("TEST19B failed SETUP: one request, no second RECORD, no RTP, AltAudio retained; silent={silent_setup}");
@@ -526,6 +535,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool) {
         worker.await.unwrap().unwrap();feed.await.unwrap();
         assert_eq!(s.alt_setups.load(Ordering::Acquire),1);
         assert_eq!(s.alt_teardowns.load(Ordering::Acquire),usize::from(!keep_alt));
+        if keep_alt { assert!(s.alt_packets.load(Ordering::Acquire)>alt_before_media,"no concurrent AltAudio RTP"); }
         assert_eq!(s.audio_setups.load(Ordering::Acquire),1);
         assert!(s.pending_feedback.load(Ordering::Acquire)>=2);
         assert_eq!(s.records.load(Ordering::Acquire),2);
