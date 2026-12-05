@@ -33,12 +33,33 @@ struct State {
     pcm_recovery_at: Option<std::time::Instant>,
 }
 
-#[derive(Default)]
+/// Separate experimental profile, not enabled by TEST24's standard APK.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferProfile { Baseline, Experimental300 }
+impl BufferProfile {
+    fn max_frames(self) -> usize {
+        match self { Self::Baseline=>MAX_FRAMES,Self::Experimental300=>14400 }
+    }
+    fn prebuffer(self) -> usize {
+        match self { Self::Baseline=>PREBUFFER,Self::Experimental300=>9600 }
+    }
+}
 pub struct MediaAudio {
     state: Mutex<State>,
+    profile: BufferProfile,
+}
+impl Default for MediaAudio {
+    fn default() -> Self {
+        Self::with_profile(if cfg!(feature="pcm-buffer-experiment") {
+            BufferProfile::Experimental300
+        } else { BufferProfile::Baseline })
+    }
 }
 
 impl MediaAudio {
+    pub fn with_profile(profile: BufferProfile) -> Self {
+        Self { state:Mutex::new(State::default()),profile }
+    }
     pub(crate) fn set_resource_muted(&self, muted: bool) {
         if let Ok(mut s)=self.state.lock() {
             if s.resource_muted == muted { return; }
@@ -107,7 +128,7 @@ impl MediaAudio {
             s.first_after_flush=false;
             s.pcm_recovery_at=Some(now);
         }
-        let excess = (s.frames.len()+incoming).saturating_sub(MAX_FRAMES);
+        let excess = (s.frames.len()+incoming).saturating_sub(self.profile.max_frames());
         s.frames.drain(..excess);
         s.dropped += excess as u64;
         if excess>0 { s.overflows+=1; }
@@ -125,7 +146,7 @@ impl MediaAudio {
     }
     pub fn log_stats(&self) {
         if let Ok(s)=self.state.lock() {
-            tracing::info!(received_frames=s.received, queue_depth=s.frames.len(), queue_depth_ms=s.frames.len()/48, peak_depth=s.peak_depth, peak_depth_ms=s.peak_depth/48,
+            tracing::info!(profile=?self.profile, prebuffer_ms=self.profile.prebuffer()/48, capacity_ms=self.profile.max_frames()/48, received_frames=s.received, queue_depth=s.frames.len(), queue_depth_ms=s.frames.len()/48, peak_depth=s.peak_depth, peak_depth_ms=s.peak_depth/48,
                 resource_muted=s.resource_muted, resource_discarded_frames=s.resource_discarded,
                 underruns=s.underruns, overflows=s.overflows, overflow_discarded_frames=s.dropped,
                 flush_discarded_frames=s.flushed, silence_output_frames=s.silence_frames,
@@ -141,7 +162,7 @@ impl MediaAudio {
         // Keep existing RTP clock moving with silence, never feed captured
         // media while BMW owns mainAudio or is using native speech/calls.
         if s.resource_muted { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
-        if !s.primed && s.frames.len() < PREBUFFER { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
+        if !s.primed && s.frames.len() < self.profile.prebuffer() { s.silence_frames+=OUTPUT_FRAMES as u64; return silence; }
         if s.frames.len() < INPUT_FRAMES {
             if s.primed { s.underruns+=1; }
             s.silence_frames+=OUTPUT_FRAMES as u64;
@@ -244,6 +265,55 @@ mod tests {
         assert!(b.tick().chunks_exact(2).all(|p|p==[3000,-3000]));
         let s=b.state.lock().unwrap();
         assert_eq!(s.resource_discarded,4800);assert_eq!(s.flushed,4800);
+    }
+    #[test]
+    fn bmw24_buffer_gap_comparison() {
+        let baseline=MediaAudio::with_profile(BufferProfile::Baseline);
+        let experiment=MediaAudio::with_profile(BufferProfile::Experimental300);
+        let input=pcm(480,1000,-1000);
+        for b in [&baseline,&experiment] {
+            b.pending();assert!(b.accept());
+            // Same deterministic 10ms cadence, let both prefill and run.
+            for _ in 0..50 { assert!(b.push_pcm(&input)); b.tick(); }
+        }
+        let before_base=baseline.state.lock().unwrap().silence_frames;
+        let before_exp=experiment.state.lock().unwrap().silence_frames;
+        // Eight missing 10ms ticks: an 80ms modeled gap, close to the
+        // reported 75ms maximum. Not a replay of the actual phone trace.
+        for _ in 0..8 { baseline.tick();experiment.tick(); }
+        {
+            let b=baseline.state.lock().unwrap();
+            let e=experiment.state.lock().unwrap();
+            assert_eq!(b.underruns,1);assert!(b.silence_frames>before_base);
+            assert_eq!(e.underruns,0);assert_eq!(e.silence_frames,before_exp);
+            assert!(e.frames.len()<=14400);
+            println!("TEST24 BUFFER simulated 80ms gap: baseline underruns={} silence_frames={} experimental underruns={} silence_frames={}",b.underruns,b.silence_frames-before_base,e.underruns,e.silence_frames-before_exp);
+        }
+        for _ in 0..30 { baseline.push_pcm(&input);baseline.tick();experiment.push_pcm(&input);experiment.tick(); }
+        assert_eq!(experiment.state.lock().unwrap().overflows,0);
+    }
+    #[test]
+    fn bmw24_buffer_experiment_has_hard_cap_and_flush() {
+        let b=MediaAudio::with_profile(BufferProfile::Experimental300);
+        b.pending();assert!(b.accept());
+        assert!(b.push_pcm(&pcm(9600,1,1)));
+        assert!(b.push_pcm(&pcm(9600,2,2)));
+        {
+            let s=b.state.lock().unwrap();
+            assert_eq!(s.frames.len(),14400);assert_eq!(s.dropped,4800);
+            assert_eq!(s.overflows,1);
+        }
+        b.flush();assert!(b.tick().iter().all(|v|*v==0));
+        assert!(b.push_pcm(&pcm(9120,3,-3)));
+        assert!(b.tick().iter().all(|v|*v==0));
+        assert!(b.push_pcm(&pcm(480,3,-3)));
+        assert!(b.tick().chunks_exact(2).all(|p|p==[3,-3]));
+    }
+    #[test]
+    fn bmw24_buffer_feature_selects_expected_default() {
+        let expected=if cfg!(feature="pcm-buffer-experiment") {BufferProfile::Experimental300}
+            else {BufferProfile::Baseline};
+        assert_eq!(MediaAudio::default().profile,expected);
     }
     #[test]
     fn bmw_test11_rate_and_channels() {

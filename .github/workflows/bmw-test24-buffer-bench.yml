@@ -1,0 +1,21 @@
+name: BMW TEST 24 - separate PCM buffer bench (no APK)
+on:
+  push:
+    branches: [bmw-test-24-buffer-bench]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  buffer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build upstream toolchain
+        run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
+      - name: Compare original and experimental PCM buffer, no Android build
+        run: |
+          mkdir -p "$HOME/.cargo"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e BMW14_EXPECT_FEEDBACK=1 \
+            -v "$PWD:/src" -w /src -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
+            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; python3 slipstream-android/bmw-test14-feedback.py; python3 slipstream-android/bmw-test14-host-crypto.py; cargo test --locked -p libslipstream --lib bmw24_buffer_ -- --nocapture; cargo test --locked -p libslipstream --features pcm-buffer-experiment --lib bmw24_buffer_ -- --nocapture'
