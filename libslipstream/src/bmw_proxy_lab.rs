@@ -171,6 +171,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                     StreamDescription::Audio(a)=>{
                                         if a.stream_type==StreamType::AltAudio {
                                             assert!(with_alt);
+                                            assert_eq!(a.spf,None,"AltAudio descriptor changed");
                                             assert_eq!(stats.records.load(Ordering::Acquire),0);
                                             assert_eq!(stats.alt_setups.fetch_add(1,Ordering::AcqRel),0);
                                             response.set_plist(SetupResponse::new(&[
@@ -190,6 +191,14 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                         assert_eq!(a.audio_type,AudioType::Media);
                                         assert_eq!(a.audio_format,AudioFormat::AAC_LC_44100_STEREO);
                                         assert!(a.control_port.is_some_and(|p|p!=0));
+                                        assert_eq!(a.spf,Some(1024),"encoded SETUP samples per access unit");
+                                        assert_eq!(a.audio_latency_ms,100,"keep TEST20 baseline latency");
+                                        assert!(!a.input);
+                                        if with_alt && keep_alt && !reject && !silent_setup && !silent_feedback && !reject_record {
+                                            if let Some(path)=std::env::var_os("BMW_TEST20B_SETUP_FILE") {
+                                                std::fs::write(path,&req.payload).unwrap();
+                                            }
+                                        }
                                         assert_eq!(stats.audio_setups.fetch_add(1,Ordering::AcqRel),0);
                                         if silent_setup { continue; } // Deliberately never answer stream 102.
                                         if reject {

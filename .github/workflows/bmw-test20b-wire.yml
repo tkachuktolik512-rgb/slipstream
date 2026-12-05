@@ -1,0 +1,35 @@
+name: BMW TEST 20B - media descriptor wire bench
+on:
+  push:
+    branches: [bmw-test-20b-wire]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check project
+        run: python3 slipstream-android/check-builds.py
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+      - name: Prepare existing test toolchain
+        run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
+      - name: Capability fixtures and full native regression tests (no APK)
+        run: |
+          mkdir -p "$HOME/.cargo"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e BMW14_EXPECT_FEEDBACK=1 -e BMW_TEST17B_AAC_FILE=/src/target/bmw17b.aac -e BMW_TEST20B_SETUP_FILE=/src/target/bmw20b-setup.bplist \
+            -v "$PWD:/src" -w /src -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
+            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; python3 slipstream-android/bmw-test14-feedback.py; python3 slipstream-android/bmw-test14-host-crypto.py; cargo test --locked -p libslipstream --lib -- --nocapture'
+      - name: Independently decode captured SETUP plist
+        run: |
+          python3 slipstream-android/check-bmw20b-wire.py target/bmw20b-setup.bplist
+      - uses: actions/upload-artifact@v7
+        with:
+          name: TEST20B-synthetic-wire-descriptor
+          path: target/bmw20b-setup.bplist
+          if-no-files-found: error
+      - name: Confirm bench only
+        run: echo "TEST20B bench only; no APK assembly, signing or upload."

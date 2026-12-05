@@ -57,5 +57,16 @@ new = '''        info!("Audio setup request to send: {setup:?}");
         };'''
 if src.count(old) != 1:
     raise SystemExit("Audio SETUP anchor absent or already patched")
-path.write_text(src.replace(old,new))
+src = src.replace(old,new)
+# Bench-only candidate: expose actual encoder samples per access unit for
+# MainHighAudio AAC-LC. Do not change other stream descriptors or latency.
+anchor = "        let _sample_rate = encoder.output_type().sample_rate;"
+if src.count(anchor) != 1:
+    raise SystemExit("TEST20B encoder anchor absent or ambiguous")
+src = src.replace(anchor, anchor + '''
+        if stream_type == StreamType::MainHighAudio && audio_format == AudioFormat::AAC_LC_44100_STEREO {
+            desc.spf = Some(encoder.output_type().frames_per_packet as u64);
+            info!("BMW TEST20B: media samples per access unit {:?}", desc.spf);
+        }''')
+path.write_text(src)
 print("TEST20: independent pending SETUP feedback deadline patch applied; experimental")
