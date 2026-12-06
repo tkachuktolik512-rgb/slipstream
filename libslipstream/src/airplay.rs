@@ -534,6 +534,9 @@ pub async fn run_video_stream(
     let mut requested_keyframe = false;
     let mut dropped_full: u64 = 0;
     let mut frames_sent: u64 = 0;
+    let mut video_readiness=crate::bmw_startup_policy::VideoReadiness::default();
+    let mut first_video=false;
+    let mut alt_gate_at: Option<std::time::Instant>=None;
     let mut last_heartbeat = std::time::Instant::now();
     let mut frames_at_last_heartbeat: u64 = 0;
     let mut last_audio_observation = std::time::Instant::now();
@@ -577,6 +580,8 @@ pub async fn run_video_stream(
         // Leave the screen guard/keepalive alive; resume on an actual keyframe.
         let allowed = !legacy_bmw || crate::bmw_resource_policy::screen_allowed(&mode_observer.borrow());
         if !allowed {
+            video_readiness.invalidate();
+            if let Some(o)=&media_output{o.video_unready();}
             if !screen_hidden {
                 tracing::info!("BMW TEST 24: screen yielded; retain CarPlay and audio");
                 screen_hidden = true;
@@ -606,6 +611,8 @@ pub async fn run_video_stream(
         // backlog into latency, so drop the frame - and since every later delta references it,
         // ask for a keyframe so the picture recovers now rather than at the next natural IDR.
         if screen_guard.is_full() {
+            video_readiness.invalidate();
+            if let Some(o)=&media_output{o.video_unready();}
             dropped_full += 1;
             if !requested_keyframe {
                 tracing::warn!(
@@ -664,6 +671,8 @@ pub async fn run_video_stream(
             result = screen_guard.push_frame(frame) => result,
         };
         if let Err((err, _)) = push_result {
+            video_readiness.invalidate();
+            if let Some(o)=&media_output{o.video_unready();}
             // A closed screen socket means the accessory tore the session down - bail so the
             // caller can restart the whole flow from a fresh Bluetooth connection.
             if matches!(err, ScreenTransmitError::Closed) {
@@ -685,20 +694,31 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
-            if alt_was_open && !audio_ready.is_cancelled() &&
-                stream_started.elapsed() >= Duration::from_secs(2) {
+            let now=std::time::Instant::now();
+            video_readiness.success(now);
+            if !first_video {
+                first_video=true;
+                tracing::info!(elapsed_ms=stream_started.elapsed().as_millis() as u64,
+                    "BMW TEST 25: first video frame queued after RECORD ACK");
+            }
+            let stable=video_readiness.stable(now);
+            if alt_was_open && !audio_ready.is_cancelled() && stable {
                 audio_ready.cancel();
+                alt_gate_at=Some(now);
                 tracing::info!("BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released");
             }
+            // Metadata subscription does not gate media setup. Both depend on
+            // actual tunnel/mode readiness and recent successful video.
             if legacy_bmw && !metadata_allowed.is_cancelled() && mode_ack.is_cancelled() &&
-                tunnel_observer.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(20) {
+                tunnel_observer.is_cancelled() && stable {
                 metadata_allowed.cancel();
                 tracing::info!("BMW TEST 13B: metadata gate open after stable video and mode acknowledgment");
             }
-            if alt_was_open && audio_ready.is_cancelled() && stream_started.elapsed() >= Duration::from_secs(30) && metadata_allowed.is_cancelled()
-                && mode_ack.is_cancelled() && tunnel_observer.is_cancelled() && dropped_full == 0 {
+            // Retain a short AltAudio settling interval, not a 30s trial timer.
+            let alt_ready=alt_was_open && alt_gate_at.is_some_and(|t|t.elapsed()>=Duration::from_millis(300));
+            if crate::bmw_startup_policy::ready(stable,alt_ready,tunnel_observer.is_cancelled(),mode_ack.is_cancelled()) {
                 if let Some(output) = &media_output { output.video_ready(); }
-            }
+            } else if let Some(output)=&media_output {output.video_unready();}
             sent_keyframe = true;
             requested_keyframe = false;
         }
@@ -708,7 +728,9 @@ pub async fn run_video_stream(
             let state = *mode_observer.borrow();
             tracing::info!(
                 elapsed_ms = stream_started.elapsed().as_millis() as u64,
-                frames_sent, dropped_full,
+                frames_sent, dropped_full, video_recently_stable=video_readiness.stable(std::time::Instant::now()),
+                alt_settled=alt_gate_at.is_some_and(|t|t.elapsed()>=Duration::from_millis(300)),
+                pcm_and_video_fresh=media_output.as_ref().is_some_and(|o|o.fresh()),
                 tunnel_proof_queued = tunnel_observer.is_cancelled(),
                 modes_reassertion_ack = mode_ack.is_cancelled(),
                 alt_audio_open = alt_was_open && !audio_stopped.is_cancelled(),

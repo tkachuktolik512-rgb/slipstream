@@ -20,6 +20,7 @@ pub struct Output {
 fn fresh(t:Option<Instant>)->bool { t.is_some_and(|v|v.elapsed()<Duration::from_secs(2)) }
 impl Output {
     pub fn video_ready(&self) {if let Ok(mut r)=self.ready.lock(){r.video=Some(Instant::now());}}
+    pub(crate) fn video_unready(&self) {if let Ok(mut r)=self.ready.lock(){r.video=None;}}
     pub fn observe_pcm(&self,pcm:&[u8])->bool {
         if self.stop.is_cancelled() || pcm.is_empty() || pcm.len()>38400 || pcm.len()%4!=0 {return false;}
         if let Ok(mut r)=self.ready.lock(){r.pcm=Some(Instant::now());}else{return false;}
@@ -94,9 +95,23 @@ impl AudioRecorder for Recorder {
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut first=true;
             let mut stats_at=Instant::now();
+            let mut previous_tick:Option<Instant>=None;
+            let mut late_ticks=0u64;let mut max_tick_gap_ms=0u64;let mut sink_full_ticks=0u64;
             loop {
                 tokio::select!{biased;_=stop.cancelled()=>break,_=tick.tick()=>{}}
-                if stats_at.elapsed()>=Duration::from_secs(5) { bridge.log_stats(); stats_at=Instant::now(); }
+                let now=Instant::now();
+                if let Some(prev)=previous_tick {
+                    let gap=now.duration_since(prev).as_millis() as u64;
+                    max_tick_gap_ms=max_tick_gap_ms.max(gap);
+                    if gap>=20 {late_ticks+=gap/10-1;}
+                }
+                previous_tick=Some(now);
+                if stats_at.elapsed()>=Duration::from_secs(5) {
+                    bridge.log_stats();
+                    tracing::info!(estimated_missed_ticks=late_ticks,max_tick_gap_ms,sink_full_ticks,
+                        "BMW TEST 25: audio scheduler statistics");
+                    stats_at=Instant::now();
+                }
                 let Ok(mut s)=sink.lock()else{break};
                 if stop.is_cancelled(){break;}
                 if s.writable()>=882 {
@@ -108,7 +123,7 @@ impl AudioRecorder for Recorder {
                         tracing::info!("BMW TEST 17B: nonzero PCM written to encoder");
                     }
                     s.write(&pcm);
-                }
+                } else {sink_full_ticks+=1;}
             }
         }));
     }
@@ -220,6 +235,13 @@ mod tests{
         assert!(!o.healthy());
         o.stop.cancel();
         assert!(!o.take_auto_request());
+    }
+    #[test]
+    fn bmw25_video_freshness_recovers_without_second_media_request(){
+        let o=Output::default();o.observe_pcm(&[0;4]);
+        o.video_ready();o.video_unready();assert!(!o.take_auto_request());
+        o.video_ready();assert!(o.take_auto_request());
+        o.video_unready();o.video_ready();assert!(!o.take_auto_request());
     }
     #[test]
     fn bmw22_pause_allowed_only_after_gate_with_live_video(){
