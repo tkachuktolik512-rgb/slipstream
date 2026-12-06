@@ -24,6 +24,11 @@ tasks.register<Exec>("cargoNdk") {
         "cargo", "ndk", "-t", "arm64-v8a", "--platform", "30", "-o", nativeLibs,
         "build", "--release", "-p", "slipstream-android",
     )
+    // TEST25 defaults to the tested experimental profile. Build with
+    // -PpcmBufferExperiment=false for an otherwise identical baseline APK.
+    if (providers.gradleProperty("pcmBufferExperiment").orElse("true").get().toBoolean()) {
+        args("--features", "pcm-buffer-experiment")
+    }
     outputs.dir(nativeLibs)
     // Cargo knows what's changed.
     outputs.upToDateWhen { false }

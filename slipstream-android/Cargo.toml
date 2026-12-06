@@ -9,6 +9,9 @@ license.workspace = true
 name = "slipstream_android"
 crate-type = ["cdylib", "rlib"]
 
+[features]
+pcm-buffer-experiment = ["libslipstream/pcm-buffer-experiment"]
+
 [dependencies]
 backon = "1.6.0"
 catplay_carplay = { git = "https://github.com/cfraz89/catplay.git", branch = "master", default-features = false, features = ["tx"] }
