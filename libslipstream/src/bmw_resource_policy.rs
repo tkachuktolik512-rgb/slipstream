@@ -179,6 +179,18 @@ mod tests {
         assert!(media_allowed(&m.serialize_to_state()));
     }
     #[test]
+    fn bmw26_request_ui_wire_formats(){
+        use catplay_carplay::msg::Command;
+        // Independent plistlib bplist fixtures, not a round-trip of our own encoder.
+        let missing=[98,112,108,105,115,116,48,48,209,1,2,84,116,121,112,101,89,114,101,113,117,101,115,116,85,73,8,11,16,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,26];
+        let empty=[98,112,108,105,115,116,48,48,210,1,2,3,6,86,112,97,114,97,109,115,84,116,121,112,101,209,4,5,83,117,114,108,80,89,114,101,113,117,101,115,116,85,73,8,13,20,25,28,32,33,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,43];
+        for (bytes,expected) in [(&missing[..],None),(&empty[..],Some(""))] {
+            let Command::RequestUI(ui)=Command::deserialize(bytes).unwrap() else {panic!("wrong command");};
+            assert_eq!(ui.url.as_deref(),expected);
+            assert!(foreground_url(ui.url.as_deref()));
+        }
+    }
+    #[test]
     fn bmw26_request_ui_empty_only() {
         for url in [None,Some("")] {assert!(foreground_url(url));}
         for url in [" ","carplay:","nowplaying:","maps:/car/instrumentcluster/map","https://example.invalid","intent:"] {

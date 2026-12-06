@@ -433,3 +433,14 @@ patch("rtp/record/rtp_recorder.rs", [
         self.ts = ts;
         self.seq = seq;"""),
 ])
+
+
+# TEST26: parameterless requestUI is valid. The prior pinned CatPlay rejected
+# this before reaching the app handler (upstream issue #19 / PR #20).
+patch("msg/commands/command.rs", [
+    ("CommandType::RequestUI => from_value(&from_nested(&mut map)?).map(Command::RequestUI),",
+     """CommandType::RequestUI => match map.remove("params") {
+                Some(params) => from_value(&params).map(Command::RequestUI),
+                None => Ok(Command::RequestUI(CommandRequestUI { url: None })),
+            },"""),
+])

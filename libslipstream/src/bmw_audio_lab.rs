@@ -35,10 +35,17 @@ pub(crate) fn adts(out: &mut Vec<u8>, au: &[u8]) {
 
 #[test]
 fn bmw_test12c_stereo_nonzero_rtp_udp() {
-    let bridge=MediaAudio::with_profile(crate::media_audio::BufferProfile::Baseline);
+    stereo_capture(crate::media_audio::BufferProfile::Baseline,4,"BMW_TEST12C_AAC_FILE");
+}
+#[test]
+fn bmw26_experimental_buffer_known_pcm_rtp_capture(){
+    stereo_capture(crate::media_audio::BufferProfile::Experimental300,20,"BMW_TEST26_AAC_FILE");
+}
+fn stereo_capture(profile:crate::media_audio::BufferProfile,prefill:usize,export_var:&str){
+    let bridge=MediaAudio::with_profile(profile);
     bridge.pending();
     assert!(bridge.accept());
-    for i in 0..4 { assert!(bridge.push_pcm(&pcm(i))); }
+    for i in 0..prefill { assert!(bridge.push_pcm(&pcm(i))); }
     let out=Asbd::fill_aac_lc(44100,2);
     let enc=AudioEncoderDispatch::new(Asbd::fill_pcm(44100,16,16,2,false),out).unwrap();
     let mut dec=AudioDecoderDispatch::new(out).unwrap();
@@ -57,7 +64,7 @@ fn bmw_test12c_stereo_nonzero_rtp_udp() {
     let mut count=0u32;
     let mut nonzero=0usize;
     for tick in 0..200 {
-        if tick+4<200 { assert!(bridge.push_pcm(&pcm(tick+4))); }
+        if tick+prefill<200 { assert!(bridge.push_pcm(&pcm(tick+prefill))); }
         pending.extend_from_slice(&bridge.tick());
         while pending.len()>=frame_samples.get() {
             let samples:Vec<_>=pending.drain(..frame_samples.get()).collect();
@@ -93,7 +100,7 @@ fn bmw_test12c_stereo_nonzero_rtp_udp() {
     bridge.disable();
     assert!(!bridge.push_pcm(&pcm(201)));
     assert!(bridge.tick().iter().all(|&s|s==0));
-    if let Some(path)=std::env::var_os("BMW_TEST12C_AAC_FILE") {
+    if let Some(path)=std::env::var_os(export_var) {
         std::fs::write(path,&exported).unwrap();
     }
     println!("TEST12C: {count} RTP packets; {nonzero} nonzero decoded samples; ADTS bytes={}",exported.len());

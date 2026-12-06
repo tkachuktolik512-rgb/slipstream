@@ -42,6 +42,7 @@ struct Observed {
     mode_commands:AtomicUsize,
     inject_control:AtomicBool,
     media_control_port:AtomicUsize,
+    expected_latency:AtomicUsize,
     injected_control:AtomicUsize,
     received_control_reply:AtomicUsize,
     simulated_discard:AtomicUsize,
@@ -225,9 +226,11 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                         assert!(a.control_port.is_some_and(|p|p!=0));
                                         stats.media_control_port.store(a.control_port.unwrap() as usize,Ordering::Release);
                                         assert_eq!(a.spf,Some(1024),"encoded SETUP samples per access unit");
-                                        assert_eq!(a.audio_latency_ms,100,"keep TEST20 baseline latency");
+                                        let expected=stats.expected_latency.load(Ordering::Acquire);
+                                        let expected=if expected==0 {100} else {expected};
+                                        assert_eq!(u64::from(a.audio_latency_ms),expected as u64,"wrong test SETUP latency");
                                         assert!(!a.input);
-                                        if with_alt && keep_alt && !reject && !silent_setup && !silent_feedback && !reject_record && !second_record {
+                                        if expected==100 && with_alt && keep_alt && !reject && !silent_setup && !silent_feedback && !reject_record && !second_record {
                                             if let Some(path)=std::env::var_os("BMW_TEST20B_SETUP_FILE") {
                                                 std::fs::write(path,&req.payload).unwrap();
                                             }
@@ -501,13 +504,25 @@ async fn bmw22_auto_continuous_beyond_old_deadline(){
     runtime_worker_case(true,false,false,false,false,true).await;
 }
 
+#[tokio::test]
+async fn bmw26_latency_150ms_bench(){
+    runtime_worker_case_latency(true,false,false,false,false,false,150).await;
+}
+#[tokio::test]
+async fn bmw26_latency_200ms_bench(){
+    runtime_worker_case_latency(true,false,false,false,false,false,200).await;
+}
 async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool,continuous:bool) {
+    runtime_worker_case_latency(keep_alt,reject,silent_setup,silent_feedback,second_record,continuous,100).await;
+}
+async fn runtime_worker_case_latency(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool,continuous:bool,latency:u64) {
     tokio::time::timeout(Duration::from_secs(if continuous {55} else {20}),async {
         use catplay_carplay::modes::{ResourceController,ResourceManager,ResourceConstraint};
         use crate::bmw_media_output::Output;
         let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback,second_record);
         let s=&peer.observed;
         s.inject_control.store(continuous,Ordering::Release);
+        s.expected_latency.store(latency as usize,Ordering::Release);
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
             homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
             controller_features:vec![],remote_homekit_id:None,
@@ -585,6 +600,8 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         let trial_started=Instant::now();
         let mut worker=if second_record {
             tokio::spawn(crate::bmw_media_output::run_sequence(tx.clone(),output.clone(),true))
+        } else if latency!=100 {
+            tokio::spawn(crate::bmw_media_output::run_latency_bench(tx.clone(),output.clone(),latency))
         } else {
             // Call the exact entry point used by the live Android session.
             tokio::spawn(crate::bmw_media_output::run(tx.clone(),output.clone()))
@@ -688,7 +705,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         }
         assert_eq!(s.records.load(Ordering::Acquire),if second_record {2} else {1});
         let captured=s.received_aac.lock().unwrap();
-        if !second_record && !silent_feedback && !continuous {
+        if latency==100 && !second_record && !silent_feedback && !continuous {
             if let Some(path)=std::env::var_os("BMW_TEST21_AAC_FILE"){
                 std::fs::write(path,&*captured).unwrap();
             }
@@ -698,7 +715,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
                 std::fs::write(path,&*captured).unwrap();
             }
         }
-        println!("actual output worker: keep_alt={keep_alt}, second_record={second_record}, 86 AAC units");
+        println!("actual output worker: latency_ms={latency}, keep_alt={keep_alt}, second_record={second_record}, 86 AAC units");
         drop(captured);drop(screen);
         s.stop.store(true,Ordering::Release);
         peer.worker.take().unwrap().join().unwrap();
