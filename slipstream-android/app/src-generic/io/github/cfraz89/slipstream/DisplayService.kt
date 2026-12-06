@@ -8,7 +8,9 @@ import android.graphics.Point
 import android.graphics.Rect
 import android.hardware.display.DisplayManager
 import android.hardware.display.VirtualDisplay
+import android.os.Binder
 import android.os.IBinder
+import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.SystemClock
 import android.util.Log
@@ -28,8 +30,24 @@ import java.io.IOException
  * it, rather than a mirror of the phone. Hidden APIs are reached by reflection; that is allowed
  * here. Shizuku constructs it with a [Context], or with none.
  */
-class DisplayService(private val context: Context?) : IDisplayService.Stub() {
-    constructor() : this(null)
+class DisplayService(
+    private val context: Context?,
+    private val ownerUid: Int?,
+) : IDisplayService.Stub() {
+    constructor(context: Context?) : this(context, null)
+    constructor() : this(null, null)
+
+    /** NotShizuku serves only the installed Slipstream application's UID. */
+    override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
+        if (ownerUid == null) return super.onTransact(code, data, reply, flags)
+        if (Binder.getCallingUid() != ownerUid) throw SecurityException("NotShizuku: wrong caller UID")
+        val identity = Binder.clearCallingIdentity()
+        return try {
+            super.onTransact(code, data, reply, flags)
+        } finally {
+            Binder.restoreCallingIdentity(identity)
+        }
+    }
 
     private companion object {
         const val TAG = "slipstream"
@@ -253,6 +271,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
     }
 
     override fun allowNotificationListener(component: String) {
+        if (ownerUid != null && ComponentName.unflattenFromString(component)?.packageName != Variant.APP_ID) {
+            throw SecurityException("NotShizuku: listener must belong to Slipstream")
+        }
         run("cmd", "notification", "allow_listener", component)
     }
 
@@ -431,6 +452,9 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         run("settings", "get", "secure", "bluetooth_address").trim()
 
     override fun grant(pkg: String, permissions: Array<String>) {
+        if (ownerUid != null && pkg != Variant.APP_ID) {
+            throw SecurityException("NotShizuku: grants limited to Slipstream")
+        }
         for (permission in permissions) run("pm", "grant", pkg, permission)
     }
 

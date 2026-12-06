@@ -309,7 +309,9 @@ class SettingsActivity : ComponentActivity() {
     private fun setupSteps(): List<Step> = SetupIssue.of(this).map { issue ->
         val text = issue.text
         when (issue) {
-            SetupIssue.SHIZUKU_MISSING -> Step(text, "Install", SetupHelp.installShizuku, ::installShizuku)
+            SetupIssue.SHIZUKU_MISSING -> Step(text, "ADB setup", SetupHelp.startNotShizuku) {
+                startActivity(Intent(android.provider.Settings.ACTION_APPLICATION_DEVELOPMENT_SETTINGS))
+            }
             SetupIssue.SHIZUKU_STOPPED -> Step(text, "Open", SetupHelp.shizukuStopped) {
                 packageManager.getLaunchIntentForPackage(SHIZUKU_PACKAGE)?.let(::startActivity)
             }

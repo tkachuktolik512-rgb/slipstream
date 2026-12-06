@@ -47,7 +47,7 @@
 
     <application
         android:name=".SlipstreamApplication"
-        android:label="Slipstream"
+        android:label="NotShizuku"
         android:theme="@style/SlipstreamApp"
         android:icon="@mipmap/ic_sl_launcher"
         android:roundIcon="@mipmap/ic_sl_launcher"
@@ -158,6 +158,13 @@
             android:authorities="io.github.cfraz89.slipstream.logs"
             android:exported="false"
             android:grantUriPermissions="true" />
+
+        <!-- NotShizuku: only an authorized shell process may publish its own display Binder. -->
+        <provider
+            android:name=".NotShizukuProvider"
+            android:authorities="io.github.cfraz89.slipstream.notshizuku"
+            android:exported="true"
+            android:permission="android.permission.INTERACT_ACROSS_USERS_FULL" />
 
         <!-- Shizuku's handshake: how its server hands Slipstream a binder. -->
         <provider

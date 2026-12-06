@@ -53,14 +53,14 @@ object ShizukuDisplay {
     }
 
     /** Shizuku is running and has granted Slipstream access. */
-    fun available(): Boolean = try {
+    fun available(): Boolean = NotShizukuBridge.available() || try {
         Shizuku.pingBinder() && Shizuku.checkSelfPermission() == PackageManager.PERMISSION_GRANTED
     } catch (e: RuntimeException) {
         false
     }
 
     /** What keeps Slipstream from Shizuku, for the user; null where nothing does. */
-    fun problem(): String? = try {
+    fun problem(): String? = if (NotShizukuBridge.available()) null else try {
         when {
             !Shizuku.pingBinder() -> "Shizuku isn't running"
             Shizuku.checkSelfPermission() != PackageManager.PERMISSION_GRANTED ->
@@ -252,6 +252,13 @@ object ShizukuDisplay {
     }
 
     private fun bind(): IDisplayService? {
+        // Never replace a live external service in the middle of a session.
+        service?.takeIf { it.asBinder().isBinderAlive }?.let { return it }
+        NotShizukuBridge.service()?.let { return it }
+        if (service != null) {
+            service = null
+            bound = CountDownLatch(1)
+        }
         if (service == null) {
             try {
                 Shizuku.bindUserService(ARGS, CONNECTION)
@@ -267,6 +274,11 @@ object ShizukuDisplay {
 
     fun unbind() {
         active = null
+        try {
+            NotShizukuBridge.service()?.release()
+        } catch (e: RemoteException) {
+            Log.w(TAG, "NotShizuku display already gone", e)
+        }
         try {
             Shizuku.unbindUserService(ARGS, CONNECTION, true)
         } catch (ignored: RuntimeException) {

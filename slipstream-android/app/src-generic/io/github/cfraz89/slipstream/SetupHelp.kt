@@ -2,6 +2,16 @@ package io.github.cfraz89.slipstream
 
 /** What each setup step on the main screen is for, and how to see to it by hand. */
 object SetupHelp {
+    val startNotShizuku = Help(
+        "Start NotShizuku TEST 01",
+        "This experimental build has its own display service. No separate Shizuku app is needed after the service starts. ADB authorization is still required.",
+        listOf(
+            "Open Developer options and enable USB debugging, or use an already authorized ADB connection.",
+            "From the authorized ADB host, follow docs/NOTSHIZUKU-TEST01.md in the Slipstream repository.",
+            "Keep the ADB terminal open and return to NotShizuku. The setup warning should disappear when the Binder is connected.",
+        ),
+    )
+
     val installShizuku = Help(
         "Install Shizuku",
         "Shizuku lets Slipstream do what an ordinary app can't: give the head unit a screen of its own " +

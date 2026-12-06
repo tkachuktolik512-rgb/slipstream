@@ -10,7 +10,7 @@ import rikka.shizuku.Shizuku
 
 /** What's keeping Slipstream from a session, as settings and the connection screen list them. */
 enum class SetupIssue(val text: String) {
-    SHIZUKU_MISSING("Shizuku not installed"),
+    SHIZUKU_MISSING("NotShizuku not started"),
     SHIZUKU_STOPPED("Shizuku not running"),
     SHIZUKU_DENIED("Shizuku not allowed"),
     ANDROID_AUTO_MISSING("Android Auto not installed"),
@@ -28,7 +28,7 @@ enum class SetupIssue(val text: String) {
         fun of(context: Context): List<SetupIssue> {
             val issues = mutableListOf<SetupIssue>()
             val pm = context.packageManager
-            when {
+            if (!NotShizukuBridge.available()) when {
                 pm.getLaunchIntentForPackage(SHIZUKU_PACKAGE) == null -> issues += SHIZUKU_MISSING
                 !pingShizuku() -> issues += SHIZUKU_STOPPED
                 !ShizukuDisplay.available() -> issues += SHIZUKU_DENIED
