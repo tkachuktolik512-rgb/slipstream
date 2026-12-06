@@ -166,8 +166,8 @@ impl BmwRtpStats {
             stream as u8,reason,self.prepared,self.sent,self.lost,self.bytes,self.max_gap_ms,self.last_seq,self.last_timestamp);
         // Relative sender clock only. The receiver's sampleTime may have a
         // different epoch; never subtract it from a raw RTP timestamp.
-        let span=self.first_rtp.zip(self.last_timestamp).map(|((at,ts),end)|
-            (at.elapsed().as_millis() as u64,end.wrapping_sub(ts)));
+        let span=self.first_rtp.zip(self.last_timestamp).zip(self.last_send).map(|(((at,ts),end),last)|
+            (last.duration_since(at).as_millis() as u64,end.wrapping_sub(ts)));
         log::info!("BMW TEST 26: RTP pacing stream={} batches={} multi_batches={} max_batch={} sequence_gaps={} timestamp_step_errors={} sender_elapsed_ms_and_rtp_frames={:?}",
             stream as u8,self.batches,self.multi_batches,self.max_batch,self.sequence_gaps,self.timestamp_step_errors,span);
     }

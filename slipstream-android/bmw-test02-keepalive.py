@@ -318,11 +318,17 @@ pub fn bmw_control_header_hex(data:&[u8])->String {
 }
 #[derive(Default)]
 pub struct RtcpSession {
+    stream:Option<crate::msg::StreamType>,
     received:u64,malformed:u64,unknown:u64,resend_requests:u64,
     requested_packets:u64,nacks:u64,last_report:Option<std::time::Instant>,
     last_unknown:Option<std::time::Instant>,
 }
 
+impl RtcpSession {
+    pub fn for_stream(stream:crate::msg::StreamType)->Self {
+        Self{stream:Some(stream),..Self::default()}
+    }
+}
 impl UdpSession for RtcpSession {
     type Error = RtspError;
     fn on_datagram(&mut self, data: &mut [u8], peer: std::net::SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
@@ -353,14 +359,14 @@ impl UdpSession for RtcpSession {
             }
             None => {
                 if self.last_unknown.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(2)){
-                    warn!("BMW TEST 09B malformed audio control from {peer}: bytes={} header_hex={}",data.len(),bmw_control_header_hex(data));
+                    warn!("BMW TEST 09B malformed audio control from {peer}: stream={:?} bytes={} header_hex={}",self.stream.map(|s|s as u8),data.len(),bmw_control_header_hex(data));
                     self.last_unknown=Some(now);
                 }
             }
         }
         if self.last_report.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(5)){
-            info!("BMW TEST 26: RTCP RX peer={peer} received={} malformed={} unknown={} resend_requests={} requested_packets={} nacks={} control_tx=0",
-                self.received,self.malformed,self.unknown,self.resend_requests,self.requested_packets,self.nacks);
+            info!("BMW TEST 26: RTCP RX stream={:?} peer={peer} received={} malformed={} unknown={} resend_requests={} requested_packets={} nacks={} control_tx=0",
+                self.stream.map(|s|s as u8),self.received,self.malformed,self.unknown,self.resend_requests,self.requested_packets,self.nacks);
             self.last_report=Some(now);
         }
         Ok(())
@@ -443,4 +449,46 @@ patch("msg/commands/command.rs", [
                 Some(params) => from_value(&params).map(Command::RequestUI),
                 None => Ok(Command::RequestUI(CommandRequestUI { url: None })),
             },"""),
+])
+
+
+# TEST26: both RX and TX constructors must initialize the new diagnostic
+# counters, with a stream identity even when both remote ports are equal.
+rtp_rx_path=base/"rtp/rtp_receiver.rs"
+rtp_rx=rtp_rx_path.read_text()
+old="let session_ctrl = RtcpSession {};"
+if rtp_rx.count(old)!=2:
+    raise SystemExit("TEST26 unexpected RTCP construction")
+rtp_rx_path.write_text(rtp_rx.replace(old,"let session_ctrl = RtcpSession::for_stream(d.stream_type);"))
+
+# Record receiver progress against its own timebase. No clock adjustments.
+patch("carplay_tx/transmitter_impl.rs", [
+    ("    next_feedback: Instant,", """    next_feedback: Instant,
+    bmw_feedback_previous: [Option<(u64,u64,Instant)>;2],"""),
+    ("            next_feedback: Instant::now(),", """            next_feedback: Instant::now(),
+            bmw_feedback_previous: [None;2],"""),
+    ('        warn!("Stream feedback: {payload:?}");', """        warn!("Stream feedback: {payload:?}");
+        let now=Instant::now();
+        for stream in &payload.streams {
+            let slot=match stream.stream_type {
+                StreamType::AltAudio=>0,StreamType::MainHighAudio=>1,_=>continue,
+            };
+            let Some(sample)=stream.sample_time else {continue;};
+            if let Some((id,last,at))=self.bmw_feedback_previous[slot] {
+                if id==stream.stream_connection_id {
+                    if let Some(delta)=sample.checked_sub(last) {
+                        let elapsed=now.duration_since(at).as_secs_f64();
+                        if elapsed>0.0 {
+                            info!("BMW TEST 26: receiver clock stream={} sample_delta={} local_elapsed_ms={} observed_samples_per_second={:.2} advertised_sr={:?} timestamp={:?} timestamp_raw_ns={:?}",
+                                stream.stream_type as u8,delta,(elapsed*1000.0) as u64,delta as f64/elapsed,stream.sr,stream.timestamp,stream.timestamp_raw_ns);
+                        }
+                    } else {info!("BMW TEST 26: receiver sampleTime reset stream={}",stream.stream_type as u8);}
+                }
+            }
+            self.bmw_feedback_previous[slot]=Some((stream.stream_connection_id,sample,now));
+        }"""),
+])
+patch("clock/timing_server.rs", [
+    ('        debug!("Got timesync request {:?}, responding with {:?}", p, resp);',
+     '        log::info!("BMW TEST 26: NTP timing rx_xmit={:?} reply_origin={:?} reply_receive={:?} reply_transmit={:?}",p.t3,resp.t1,resp.t2,resp.t3);'),
 ])
