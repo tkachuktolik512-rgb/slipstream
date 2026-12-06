@@ -98,6 +98,7 @@ object AndroidAuto {
     fun open(context: Context, width: Int, height: Int, target: Surface): Runnable {
         if (running) close(generation)
         val gen = ++generation
+        AaLog.i("TEST25 AA generation=$gen open display source")
         val g = geometry(width, height)
         geometry = g
         val app = context.applicationContext
@@ -117,6 +118,7 @@ object AndroidAuto {
     @Synchronized
     private fun close(gen: Long) {
         if (generation != gen) return
+        AaLog.i("TEST25 AA generation=$gen intentional display close or source switch")
         running = false
         generation++
         dialler?.interrupt()
@@ -158,6 +160,7 @@ object AndroidAuto {
                         // A released decoder may still hold its old producer surface.
                         // Replace only the inner AA surface, not the CarPlay encoder.
                         target = freshSurface(gen, owner) ?: throw IOException("AA relay surface unavailable")
+                        AaLog.i("TEST25 AA generation=$gen fresh Surface acquired after cleanup")
                         noticeShown = false
                         replaceSurface = false
                     }

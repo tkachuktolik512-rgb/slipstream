@@ -78,7 +78,9 @@ object LogBundle {
         zip.putNextEntry(ZipEntry(name))
         // Not closed: that would close the zip.
         val out = zip.writer()
-        log.bufferedReader().lineSequence().filterNot(::secret).forEach {
+        log.bufferedReader().lineSequence()
+            .filter { !name.startsWith("slipstream-system.log") || "slipstream" in it.substringBefore(": ").lowercase(Locale.ROOT) }
+            .filterNot(::secret).forEach {
             out.write(it)
             out.write('\n'.code)
         }
@@ -86,8 +88,18 @@ object LogBundle {
         zip.closeEntry()
     }
 
-    /** Lines that may carry the head unit's WiFi password. */
-    private fun secret(line: String) = "passphrase=" in line || "connect-network" in line
+    /** Best-effort filtering: system logs are limited to Slipstream's tag.
+     * Do not export arbitrary settings or explicit credential material.
+     */
+    private val secretMarkers = listOf("passphrase", "connect-network", "password", "private_key",
+        "private key", "privkey", "sessionkey", "session_key", "shared secret", "shared_secret",
+        "authorization:", "bearer ", "access_token", "refresh_token", "-----begin ")
+    private fun secret(line: String): Boolean {
+        val lower = line.lowercase(Locale.ROOT)
+        return secretMarkers.any { it in lower }
+    }
+    private val safeSettings = setOf("mode", "codec", "fps", "bitrate", "density",
+        "aa_server_found", "resolution", "width", "height")
 
     private fun add(zip: ZipOutputStream, name: String, bytes: ByteArray) {
         zip.putNextEntry(ZipEntry(name))
@@ -107,11 +119,11 @@ object LogBundle {
             .append(" (").append(Build.DISPLAY).append(")\n")
             .append("Shizuku: ").append(if (ShizukuDisplay.available()) "yes" else "no").append("\n\n")
             .append("Settings:\n")
-        for ((key, value) in Profiles.global(context).all) {
+        for ((key, value) in Profiles.global(context).all.filterKeys { it in safeSettings }) {
             append("  ").append(key).append(" = ").append(value).append('\n')
         }
-        append("Profile ").append(Profiles.selected(context).name).append(":\n")
-        for ((key, value) in Variant.prefs(context).all) {
+        append("Selected profile settings:\n")
+        for ((key, value) in Variant.prefs(context).all.filterKeys { it in safeSettings }) {
             append("  ").append(key).append(" = ").append(value).append('\n')
         }
     }

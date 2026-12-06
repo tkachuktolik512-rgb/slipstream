@@ -29,6 +29,7 @@ struct Observed {
     stop:AtomicBool,
     records:AtomicUsize,
     screen_bytes:AtomicUsize,
+    screen_setups:AtomicUsize,
     audio_setups:AtomicUsize,
     media_setup_ack:AtomicBool,
     alt_setups:AtomicUsize,
@@ -165,6 +166,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                 assert_eq!(setup.streams.len(),1);
                                 match &setup.streams[0] {
                                     StreamDescription::Screen(_)=>{
+                                        assert_eq!(stats.screen_setups.fetch_add(1,Ordering::AcqRel),0);
                                         assert_eq!(stats.records.load(Ordering::Acquire),0);
                                         response.set_plist(SetupResponse::new(&[
                                             StreamDescriptionResponseScreen::new(screen.local_addr().unwrap().port()).into()
@@ -598,6 +600,20 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         }
         if continuous {
             let packets=s.audio_packets.load(Ordering::Acquire);
+            let video_before=s.screen_bytes.load(Ordering::Acquire);
+            screen.discard_pending_video();
+            let au=crate::access_unit::split_access_unit(&h264,crate::airplay::VideoCodec::H264);
+            assert!(screen.push_frame(EncodedVideoFrame{
+                pts:Pts(Instant::now()+Duration::from_millis(100)),width:32,height:32,
+                data:BytesMut::from(au.data.as_slice()),nal_offsets:Some(au.nals),is_keyframe:Some(true),
+                config:Some(AvccConfigExtended{hevc:false,avcc:AvccConfig{nal_size_len:4,sps_pps:au.parameter_sets},
+                    video_latency:Duration::ZERO,width:32,height:32,respect_timestamps:true,view:None}),
+                header_buf:BytesMut::new(),chacha_tag_buf:BytesMut::new(),
+            }).await.is_ok());
+            wait_for("TEST25 screen resume existing socket",Duration::from_secs(3),||s.screen_bytes.load(Ordering::Acquire)>video_before+128).await;
+            assert_eq!(s.screen_setups.load(Ordering::Acquire),1);
+            assert_eq!(s.records.load(Ordering::Acquire),1);
+            println!("TEST25 screen resumed with config and IDR; single screen SETUP and RECORD");
             // Real elapsed time, not mocked clock. The previous 30 s timer
             // would terminate the worker before this interval completed.
             tokio::select! {

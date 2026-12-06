@@ -107,6 +107,7 @@ impl MediaAudio {
             s.flushed += s.frames.len() as u64;
             s.frames.clear();
             s.primed = false;
+            s.buffering_since=None;
             s.last_packet = None;
             s.first_after_flush=true;
             s.pcm_recovery_at=None;
