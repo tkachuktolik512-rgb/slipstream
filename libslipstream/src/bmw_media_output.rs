@@ -97,6 +97,7 @@ impl AudioRecorder for Recorder {
             let mut stats_at=Instant::now();
             let mut previous_tick:Option<Instant>=None;
             let mut late_ticks=0u64;let mut max_tick_gap_ms=0u64;let mut sink_full_ticks=0u64;
+            let mut encoder_input_frames=0u64;let mut encoder_write_ticks=0u64;let mut min_sink_writable=usize::MAX;
             loop {
                 tokio::select!{biased;_=stop.cancelled()=>break,_=tick.tick()=>{}}
                 let now=Instant::now();
@@ -108,13 +109,14 @@ impl AudioRecorder for Recorder {
                 previous_tick=Some(now);
                 if stats_at.elapsed()>=Duration::from_secs(5) {
                     bridge.log_stats();
-                    tracing::info!(estimated_missed_ticks=late_ticks,max_tick_gap_ms,sink_full_ticks,
+                    tracing::info!(estimated_missed_ticks=late_ticks,max_tick_gap_ms,sink_full_ticks,encoder_input_frames,encoder_write_ticks,min_sink_writable,
                         "BMW TEST 25: audio scheduler statistics");
                     stats_at=Instant::now();
                 }
                 let Ok(mut s)=sink.lock()else{break};
                 if stop.is_cancelled(){break;}
-                if s.writable()>=882 {
+                let writable=s.writable();min_sink_writable=min_sink_writable.min(writable);
+                if writable>=882 {
                     let mut pcm=bridge.tick();
                     // Diagnostic volume cap; retain both channels independently.
                     for v in &mut pcm {*v/=4;}
@@ -123,6 +125,7 @@ impl AudioRecorder for Recorder {
                         tracing::info!("BMW TEST 17B: nonzero PCM written to encoder");
                     }
                     s.write(&pcm);
+                    encoder_input_frames+=441;encoder_write_ticks+=1;
                 } else {sink_full_ticks+=1;}
             }
         }));

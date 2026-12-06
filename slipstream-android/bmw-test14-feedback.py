@@ -125,10 +125,15 @@ struct BmwRtpStats {
     max_gap_ms: u64, last_send: Option<std::time::Instant>,
     last_seq: Option<u16>, last_timestamp: Option<u32>,
     last_report: Option<std::time::Instant>,
+    first_rtp: Option<(std::time::Instant,u32)>,
+    batches:u64, multi_batches:u64, max_batch:usize, sequence_gaps:u64, timestamp_step_errors:u64,
 }
 impl BmwRtpStats {
     fn observe(&mut self, stream: StreamType, batch: &[&[u8]], sent: usize) {
         let now=std::time::Instant::now();
+        self.batches+=1;
+        self.max_batch=self.max_batch.max(batch.len());
+        if batch.len()>1 {self.multi_batches+=1;}
         self.prepared+=batch.len() as u64;
         self.sent+=sent as u64;
         self.lost+=(batch.len()-sent) as u64;
@@ -136,9 +141,17 @@ impl BmwRtpStats {
         if sent>0 {
             // RTP sequence and timestamp are in the clear fixed header.
             // Report only numeric header counters; no ciphertext or keys.
-            if let Some(p)=batch.get(sent-1).filter(|p|p.len()>=12) {
-                self.last_seq=Some(u16::from_be_bytes([p[2],p[3]]));
-                self.last_timestamp=Some(u32::from_be_bytes([p[4],p[5],p[6],p[7]]));
+            for p in batch.iter().take(sent).filter(|p|p.len()>=12) {
+                let seq=u16::from_be_bytes([p[2],p[3]]);
+                let ts=u32::from_be_bytes([p[4],p[5],p[6],p[7]]);
+                self.first_rtp.get_or_insert((now,ts));
+                if let Some(previous)=self.last_seq {
+                    if seq.wrapping_sub(previous)!=1 {self.sequence_gaps+=1;}
+                    else if stream==StreamType::MainHighAudio && self.last_timestamp.is_some_and(|t|ts.wrapping_sub(t)!=1024) {
+                        self.timestamp_step_errors+=1;
+                    }
+                }
+                self.last_seq=Some(seq);self.last_timestamp=Some(ts);
             }
             if let Some(prev)=self.last_send { self.max_gap_ms=self.max_gap_ms.max(now.duration_since(prev).as_millis() as u64); }
             self.last_send=Some(now);
@@ -151,6 +164,12 @@ impl BmwRtpStats {
     fn report(&self, stream: StreamType, reason: &str) {
         log::info!("BMW TEST 23: RTP statistics stream={} reason={} prepared={} submitted={} not_submitted={} bytes={} max_submission_gap_ms={} last_sequence={:?} last_timestamp={:?}",
             stream as u8,reason,self.prepared,self.sent,self.lost,self.bytes,self.max_gap_ms,self.last_seq,self.last_timestamp);
+        // Relative sender clock only. The receiver's sampleTime may have a
+        // different epoch; never subtract it from a raw RTP timestamp.
+        let span=self.first_rtp.zip(self.last_timestamp).map(|((at,ts),end)|
+            (at.elapsed().as_millis() as u64,end.wrapping_sub(ts)));
+        log::info!("BMW TEST 26: RTP pacing stream={} batches={} multi_batches={} max_batch={} sequence_gaps={} timestamp_step_errors={} sender_elapsed_ms_and_rtp_frames={:?}",
+            stream as u8,self.batches,self.multi_batches,self.max_batch,self.sequence_gaps,self.timestamp_step_errors,span);
     }
 }
 '''

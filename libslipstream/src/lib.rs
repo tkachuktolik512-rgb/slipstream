@@ -26,3 +26,6 @@ mod bmw_audio_policy;
 mod bmw_resource_policy;
 
 mod bmw_startup_policy;
+
+#[cfg(test)]
+mod bmw_rtcp_lab;

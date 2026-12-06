@@ -310,17 +310,58 @@ pub fn bmw_decode_control(data: &[u8]) -> Option<BmwControlPacket> {
     }
 }
 
+/// Only log the common four-byte header of unknown control packets; never
+/// export unknown payload bytes, auth material, or audio.
+pub fn bmw_control_header_hex(data:&[u8])->String {
+    if data.first().is_none_or(|b|b>>6!=2){return "non-v2".into();}
+    data.iter().take(4).map(|b|format!("{b:02x}")).collect::<Vec<_>>().join("")
+}
 #[derive(Default)]
-pub struct RtcpSession {}
+pub struct RtcpSession {
+    received:u64,malformed:u64,unknown:u64,resend_requests:u64,
+    requested_packets:u64,nacks:u64,last_report:Option<std::time::Instant>,
+    last_unknown:Option<std::time::Instant>,
+}
 
 impl UdpSession for RtcpSession {
     type Error = RtspError;
     fn on_datagram(&mut self, data: &mut [u8], peer: std::net::SocketAddr, _sink: &dyn UdpSocketPeer<Self>) -> Result<(), Self::Error> {
-        match bmw_decode_control(data) {
-            Some(BmwControlPacket::Unknown { packet_type, bytes }) =>
-                debug!("BMW TEST 09B unknown audio control: {peer} type={packet_type} bytes={bytes}"),
-            Some(packet) => info!("BMW TEST 09B audio control from {peer}: {packet:?}"),
-            None => warn!("BMW TEST 09B malformed audio control from {peer}: bytes={}", data.len()),
+        let now=std::time::Instant::now();
+        self.received+=1;
+        let parsed=bmw_decode_control(data);
+        match &parsed {
+            Some(BmwControlPacket::AirplayRetransmit { count,.. })=>{
+                self.resend_requests+=1;self.requested_packets+=u64::from(*count);
+            }
+            Some(BmwControlPacket::RtcpGenericNack { .. })=>self.nacks+=1,
+            Some(BmwControlPacket::Unknown { .. })=>self.unknown+=1,
+            None=>self.malformed+=1,
+            _=>{}
+        }
+        match parsed {
+            Some(BmwControlPacket::Unknown { packet_type, bytes }) => {
+                if self.last_unknown.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(2)){
+                    info!("BMW TEST 26: unknown audio control {peer} type={packet_type} bytes={bytes} header_hex={}",bmw_control_header_hex(data));
+                    self.last_unknown=Some(now);
+                }
+            }
+            Some(packet) => {
+                // For known packet layouts only, log numeric decoded fields.
+                if self.received<=4 || self.last_report.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(5)){
+                    info!("BMW TEST 09B audio control from {peer}: {packet:?}");
+                }
+            }
+            None => {
+                if self.last_unknown.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(2)){
+                    warn!("BMW TEST 09B malformed audio control from {peer}: bytes={} header_hex={}",data.len(),bmw_control_header_hex(data));
+                    self.last_unknown=Some(now);
+                }
+            }
+        }
+        if self.last_report.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(5)){
+            info!("BMW TEST 26: RTCP RX peer={peer} received={} malformed={} unknown={} resend_requests={} requested_packets={} nacks={} control_tx=0",
+                self.received,self.malformed,self.unknown,self.resend_requests,self.requested_packets,self.nacks);
+            self.last_report=Some(now);
         }
         Ok(())
     }
@@ -362,4 +403,33 @@ impl ScreenTransmitProxy {
     }
 }
 impl ScreenTransmitSink for ScreenTransmitProxy {"""),
+])
+
+
+# TEST26: observational encoder ring statistics only; do not change drain
+# behavior, packet size, timestamp progression, cipher, or resampling.
+patch("rtp/record/rtp_recorder.rs", [
+    ("    last_send: Option<Instant>,", """    last_send: Option<Instant>,
+    diag_at: Instant,
+    diag_peak_samples: usize,
+    diag_overflow_samples: u64,
+    diag_consumed_samples: u64,"""),
+    ("                last_send: None,", """                last_send: None,
+                diag_at: Instant::now(),
+                diag_peak_samples: 0,
+                diag_overflow_samples: 0,
+                diag_consumed_samples: 0,"""),
+    ("        let (overflow, readable) = self.ring.readable_slice();", """        let (overflow, readable) = self.ring.readable_slice();
+        self.diag_peak_samples=self.diag_peak_samples.max(readable.len());
+        self.diag_overflow_samples+=overflow as u64;
+        let diag_depth=readable.len();"""),
+    ("        self.ts = ts;\n        self.seq = seq;", """        self.diag_consumed_samples+=(samples_to_commit-overflow) as u64;
+        if self.diag_at.elapsed()>=std::time::Duration::from_secs(5) {
+            log::info!("BMW TEST 26: encoder ring stream={} depth_samples={} peak_samples={} overflow_samples={} consumed_samples={} samples_per_packet={}",
+                self.stream_type as u8,diag_depth,self.diag_peak_samples,self.diag_overflow_samples,
+                self.diag_consumed_samples,self.samples_per_packet.get());
+            self.diag_at=Instant::now();
+        }
+        self.ts = ts;
+        self.seq = seq;"""),
 ])

@@ -40,6 +40,11 @@ struct Observed {
     audio_packets:AtomicUsize,
     received_aac:std::sync::Mutex<Vec<u8>>,
     mode_commands:AtomicUsize,
+    inject_control:AtomicBool,
+    media_control_port:AtomicUsize,
+    injected_control:AtomicUsize,
+    received_control_reply:AtomicUsize,
+    simulated_discard:AtomicUsize,
 }
 
 struct Peer {
@@ -99,6 +104,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
         let mut input=BytesMut::new();
         let mut pending:Option<(Instant,RtspResponse)>=None;
         let mut buf=[0u8;65536];
+        let mut control_due:Option<(Instant,u16)>=None;
         while !stats.stop.load(Ordering::Acquire) && started.elapsed()<Duration::from_secs(65) {
             accept(&control,&mut cs); accept(&screen,&mut ss); accept(&events,&mut es);
             if let Some(s)=ss.as_mut() {
@@ -108,6 +114,22 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
             }
             if let Ok((n,_))=alt_data.recv_from(&mut buf) {
                 if n>0 { stats.alt_packets.fetch_add(1,Ordering::AcqRel); }
+            }
+            if let Some((at,seq))=control_due {
+                if Instant::now()>=at {
+                    let port=stats.media_control_port.load(Ordering::Acquire) as u16;
+                    assert_ne!(port,0);
+                    let seq=seq.to_be_bytes();
+                    let addr=(Ipv4Addr::LOCALHOST,port);
+                    audio_control.send_to(&[0x80,0xd5,0,1,seq[0],seq[1],0,1],addr).unwrap();
+                    audio_control.send_to(&[0x81,205,0,3,0,0,0,1,0,0,0,0,seq[0],seq[1],0,0],addr).unwrap();
+                    audio_control.send_to(&[0x80,0xd5,0,3,0,0,0,0,0,1,0,2,0,0,0,0],addr).unwrap();
+                    stats.injected_control.fetch_add(3,Ordering::AcqRel);
+                    control_due=None;
+                }
+            }
+            if stats.inject_control.load(Ordering::Acquire) {
+                if audio_control.recv_from(&mut buf).is_ok() {stats.received_control_reply.fetch_add(1,Ordering::AcqRel);}
             }
             if let Ok((n,_))=data.recv_from(&mut buf) {
                 // For TEST21, the existing session RECORD and successful SETUP suffice.
@@ -123,6 +145,12 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                 assert_eq!(h.payload_type,StreamType::MainHighAudio as u8);
                 assert_eq!(h.sequence_number,index as u16);
                 assert_eq!(h.timestamp,index as u32*1024);
+                if index==100 && stats.inject_control.load(Ordering::Acquire) {
+                    // Simulate receiver-side discard after actual UDP arrival.
+                    // Request it 100ms later; the sender must not invent a reply.
+                    stats.simulated_discard.fetch_add(1,Ordering::AcqRel);
+                    control_due=Some((Instant::now()+Duration::from_millis(100),h.sequence_number));
+                }
                 if index<86 {
                     crate::bmw_audio_lab::adts(&mut stats.received_aac.lock().unwrap(),p.payload());
                 }
@@ -195,6 +223,7 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                         assert_eq!(a.audio_type,AudioType::Media);
                                         assert_eq!(a.audio_format,AudioFormat::AAC_LC_44100_STEREO);
                                         assert!(a.control_port.is_some_and(|p|p!=0));
+                                        stats.media_control_port.store(a.control_port.unwrap() as usize,Ordering::Release);
                                         assert_eq!(a.spf,Some(1024),"encoded SETUP samples per access unit");
                                         assert_eq!(a.audio_latency_ms,100,"keep TEST20 baseline latency");
                                         assert!(!a.input);
@@ -478,6 +507,7 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
         use crate::bmw_media_output::Output;
         let mut peer=spawn_peer_variant(reject,false,true,keep_alt,silent_setup,silent_feedback,second_record);
         let s=&peer.observed;
+        s.inject_control.store(continuous,Ordering::Release);
         let tx=AirPlayTransmitterProxy::connect(AirPlayTransmitterBootstrap{
             homekit:HomekitStorageFile::memory(),peer_ip:peer.address,
             controller_features:vec![],remote_homekit_id:None,
@@ -623,6 +653,10 @@ async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_
             assert!(!output.stop.is_cancelled());
             assert!(output.healthy());
             assert!(s.audio_packets.load(Ordering::Acquire)>packets+1000,"continuous RTP stalled");
+            assert_eq!(s.injected_control.load(Ordering::Acquire),3);
+            assert_eq!(s.simulated_discard.load(Ordering::Acquire),1);
+            assert_eq!(s.received_control_reply.load(Ordering::Acquire),0,"unexpected control reply");
+            println!("TEST26 UDP control: synthetic delayed loss request, 3 injected controls, no speculative TX, continuous RTP");
             // Exercise the same live media worker and bridge across resource
             // suspension. This is a local sender test, not a BMW speech test.
             let before_mute=s.audio_packets.load(Ordering::Acquire);
