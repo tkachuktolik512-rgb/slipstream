@@ -343,3 +343,23 @@ print("BMW TEST 09B passive audio control decoding and guarded audio setup appli
 patch("carplay_tx/transmitter_proxy.rs", [
     ("        let mut closed = self.closed.subscribe();\n\n        while closed.changed().await.is_ok() {", "        let mut closed = self.closed.subscribe();\n        if let Some(err) = closed.borrow().clone() {\n            return err;\n        }\n\n        while closed.changed().await.is_ok() {"),
 ])
+
+
+# TEST25: allow a sender to drop only queued, not-yet-submitted video ops
+# when the screen resource is yielded, preserving shutdown and TCP state.
+patch("screen/tx/screen_tx_proxy.rs", [
+    ("impl ScreenTransmitSink for ScreenTransmitProxy {", """
+impl ScreenTransmitProxy {
+    pub fn discard_pending_video(&mut self) -> usize {
+        let mut ops=self.queue.lock().unwrap();
+        let before=ops.len();
+        ops.retain(|op|op.is_shutdown());
+        let dropped=before-ops.len();
+        self.needs_keyframe=true;
+        self.last_config=None;
+        self.notify_frame_consumed.notify();
+        dropped
+    }
+}
+impl ScreenTransmitSink for ScreenTransmitProxy {"""),
+])

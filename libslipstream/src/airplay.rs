@@ -557,6 +557,10 @@ pub async fn run_video_stream(
     // The held keyframe goes out first, so the stream opens on it.
     let mut pending = Some(first_frame);
     let mut screen_hidden = false;
+    let mut frames_received=0u64;let mut dropped_ownership=0u64;let mut dropped_stale=0u64;
+    let mut waiting_resume_idr=false;
+    let mut last_idr:Option<std::time::Instant>=None;
+    let mut last_video_state_log=std::time::Instant::now();
     loop {
         let encoded = match pending.take() {
             Some(frame) => frame,
@@ -572,6 +576,7 @@ pub async fn run_video_stream(
                 }
             },
         };
+        frames_received+=1;
         if screen_guard.is_closed() {
             audio_stopped.cancel();
             return Err(eyre!("BMW TEST 09C: screen closed"));
@@ -580,14 +585,21 @@ pub async fn run_video_stream(
         // Leave the screen guard/keepalive alive; resume on an actual keyframe.
         let allowed = !legacy_bmw || crate::bmw_resource_policy::screen_allowed(&mode_observer.borrow());
         if !allowed {
+            dropped_ownership+=1;
             video_readiness.invalidate();
             if let Some(o)=&media_output{o.video_unready();}
             if !screen_hidden {
                 tracing::info!("BMW TEST 24: screen yielded; retain CarPlay and audio");
                 screen_hidden = true;
+                dropped_stale+=screen_guard.discard_pending_video() as u64;
                 sent_keyframe = false;
                 requested_keyframe = false;
                 next_pts = None;
+            }
+            if last_video_state_log.elapsed()>=Duration::from_secs(5) {
+                tracing::info!(state=?*mode_observer.borrow(),frames_received,frames_sent,dropped_ownership,dropped_full,dropped_stale,
+                    "BMW TEST 25: video RESOURCE_YIELDED; encoder active, waiting for explicit ownership return");
+                last_video_state_log=std::time::Instant::now();
             }
             continue;
         }
@@ -595,8 +607,28 @@ pub async fn run_video_stream(
             screen_hidden = false;
             sent_keyframe = false;
             requested_keyframe = true;
+            waiting_resume_idr=true;
+            next_pts=None;
+            // Drop this pre-return frame and all queued encoder input.
+            dropped_stale+=1+screen_guard.discard_pending_video() as u64;
+            // Bound draining: a fast producer must not trap the receiver loop.
+            for _ in 0..64 {if video_rx.try_recv().is_ok(){dropped_stale+=1;}else{break;}}
             let _ = keyframe_tx.try_send(());
             tracing::info!("BMW TEST 24: screen returned; request fresh keyframe");
+            continue;
+        }
+        if waiting_resume_idr {
+            // Android's keyframe request attaches SPS/PPS from its current
+            // encoder generation. Do not restart on a stale bare IDR.
+            if !encoded.keyframe || encoded.config.is_none() {
+                dropped_stale+=1;
+                if last_video_state_log.elapsed()>=Duration::from_secs(1) {
+                    let _=keyframe_tx.try_send(());
+                    tracing::info!("BMW TEST 25: WAITING_KEYFRAME with fresh SPS/PPS");
+                    last_video_state_log=std::time::Instant::now();
+                }
+                continue;
+            }
         }
         let data_len = encoded.data.len();
         let is_keyframe = encoded.keyframe;
@@ -694,6 +726,11 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
+            if waiting_resume_idr {
+                waiting_resume_idr=false;
+                tracing::info!("BMW TEST 25: video STREAMING; fresh IDR and config queued");
+            }
+            if is_keyframe {last_idr=Some(std::time::Instant::now());}
             let now=std::time::Instant::now();
             video_readiness.success(now);
             if !first_video {
@@ -728,7 +765,9 @@ pub async fn run_video_stream(
             let state = *mode_observer.borrow();
             tracing::info!(
                 elapsed_ms = stream_started.elapsed().as_millis() as u64,
-                frames_sent, dropped_full, video_recently_stable=video_readiness.stable(std::time::Instant::now()),
+                frames_received, frames_sent, dropped_ownership, dropped_stale, dropped_full,
+                last_idr_age_ms=last_idr.map(|t|t.elapsed().as_millis() as u64),
+                video_recently_stable=video_readiness.stable(std::time::Instant::now()),
                 alt_settled=alt_gate_at.is_some_and(|t|t.elapsed()>=Duration::from_millis(300)),
                 pcm_and_video_fresh=media_output.as_ref().is_some_and(|o|o.fresh()),
                 tunnel_proof_queued = tunnel_observer.is_cancelled(),
@@ -867,7 +906,8 @@ async fn handle_accessory_commands(
             "Accessory HID device"
         );
     }
-    let mut pending: Option<std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>> = None;
+    type ModePending=(std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>,ResourceController);
+    let mut pending: Option<ModePending> = None;
     // Separate acknowledgment for an explicit screen foreground request.
     type UiPending = (std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>, ResourceController);
     let mut pending_ui: Option<UiPending> = None;
@@ -877,9 +917,10 @@ async fn handle_accessory_commands(
     loop {
         let mut cmd = tokio::select! {
             result = async { pending_ui.as_mut().expect("pending UI").0.as_mut().await }, if pending_ui.is_some() => {
-                let (_, previous) = pending_ui.take().expect("pending UI");
+                let (_, candidate) = pending_ui.take().expect("pending UI");
                 match result {
                     Ok(resp) if resp.status == HttpStatus::Ok => {
+                        modes=candidate;
                         mode_state_tx.send_replace(modes.serialize_to_state());
                         let _ = keyframe_tx.try_send(());
                         tracing::info!(cseq=?resp.cseq, "BMW TEST 24: explicit RequestUI modesChanged acknowledged");
@@ -887,20 +928,25 @@ async fn handle_accessory_commands(
                     result => {
                         // No intervening ChangeModes transaction (it clears the
                         // pending future). Do not show video on an uncertain grant.
-                        modes=previous;
+                        // Candidate was never committed; current state stays unchanged.
                         mode_state_tx.send_replace(modes.serialize_to_state());
                         tracing::warn!(?result, "BMW TEST 24: RequestUI grant unconfirmed; screen remains yielded");
                     }
                 }
                 continue;
             }
-            response = async { pending.as_mut().expect("pending modesChanged").as_mut().await }, if pending.is_some() => {
-                pending = None;
+            response = async { pending.as_mut().expect("pending modesChanged").0.as_mut().await }, if pending.is_some() => {
+                let (_,candidate)=pending.take().expect("pending modesChanged");
                 let output = media_output.as_ref().expect("media output");
                 match response {
                     Ok(resp) if resp.status == HttpStatus::Ok => {
                         tracing::info!(cseq=?resp.cseq, "BMW TEST 17B: modesChanged RTSP OK");
-                        if output.fresh() && bmw17b_modes_valid(&modes) {output.granted.cancel();}
+                        if output.fresh() && bmw17b_modes_valid(&candidate) && !output.stop.is_cancelled() {
+                            modes=candidate;
+                            output.bridge.set_resource_muted(!crate::bmw_resource_policy::media_allowed(&modes.serialize_to_state()));
+                            mode_state_tx.send_replace(modes.serialize_to_state());
+                            output.granted.cancel();
+                        }
                         else {
                             tracing::warn!("BMW TEST 24: initial media grant stale; abandon media activation only");
                             output.stop.cancel();
@@ -918,7 +964,7 @@ async fn handle_accessory_commands(
                 // After activation, screen, speech and audio ownership are
                 // independent. Do not cancel the session on a resource change.
                 if claimed && !output.started.load(std::sync::atomic::Ordering::Acquire)
-                    && pending.is_some() && !bmw17b_modes_valid(&modes) {
+                    && pending.as_ref().is_some_and(|(_,candidate)|!bmw17b_modes_valid(candidate)) {
                     tracing::warn!("BMW TEST 24: resource changed during pending initial grant; cancel media only");
                     output.stop.cancel();
                 }
@@ -932,11 +978,8 @@ async fn handle_accessory_commands(
                     let command = Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
                     match tx.send_command_noresp(&command, Duration::from_secs(2)) {
                         Ok(response) => {
-                            modes = next;
-                            output.bridge.set_resource_muted(!crate::bmw_resource_policy::media_allowed(&state));
-                            mode_state_tx.send_replace(state);
                             claimed = true;
-                            pending = Some(Box::pin(response));
+                            pending = Some((Box::pin(response),next));
                             tracing::info!(?state, "BMW TEST 17B: modesChanged queued");
                         }
                         Err(err) => {
@@ -962,6 +1005,13 @@ async fn handle_accessory_commands(
                     else { modes.process_request_to_response(change) };
                 let after = modes.serialize_to_state();
                 tracing::info!(?before, ?change, ?after, ?resp, "BMW TEST 10: ChangeModes transaction");
+                if !resp.is_error() && pending.is_some() {
+                    // A receiver transaction supersedes the pending local
+                    // claim. Fail this uncertain one-shot media attempt only.
+                    pending.take();
+                    if let Some(output)=&media_output{output.stop.cancel();}
+                    tracing::warn!("BMW TEST 25: ChangeModes supersedes pending initial media grant");
+                }
                 if let Some(output) = &media_output {
                     // Only valid transactions affect ownership. Flush old PCM
                     // when native speech/calls or a native audio owner intervenes.
@@ -984,6 +1034,7 @@ async fn handle_accessory_commands(
                 }
             }
             Command::RequestUI(ui) if legacy_bmw => {
+                tracing::info!(has_url=ui.url.is_some(),pending_ui=pending_ui.is_some(),state=?modes.serialize_to_state(),"BMW TEST 25: RequestUI RX");
                 // Source evidence: receiver requestUI is a foreground nudge.
                 // Deep links are not implemented. Respect the current constraints.
                 if ui.url.is_some() {
@@ -1009,8 +1060,7 @@ async fn handle_accessory_commands(
                 let command=Command::ModesChanged(catplay_carplay::msg::CommandModesChanged(state.serialize()));
                 match tx.send_command_noresp(&command,Duration::from_secs(2)) {
                     Ok(response) => {
-                        pending_ui=Some((Box::pin(response),modes));
-                        modes=next;
+                        pending_ui=Some((Box::pin(response),next));
                         tracing::info!(?state, "BMW TEST 24: explicit RequestUI modesChanged queued");
                         cmd.respond_ok();
                     }

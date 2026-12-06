@@ -359,6 +359,16 @@ class AaSession(
                         Control.AudioFocusNotification.AudioFocusStateType.STATE_GAIN_TRANSIENT_GUIDANCE_ONLY
                     else -> Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS
                 }
+                if (state == Control.AudioFocusNotification.AudioFocusStateType.STATE_LOSS) {
+                    // A real AA focus loss invalidates old buffered PCM. Keep
+                    // the session and normal focus negotiation; never force PLAY.
+                    synchronized(this) {
+                        fragment = null
+                        fragmentDiscard = false
+                        audio?.flushMediaAudio()
+                    }
+                    AaLog.i("TEST25 AA focus loss; stale PCM flushed")
+                }
                 val sent = send(
                     AapMessage(
                         message.channel, Control.ControlMsgType.MESSAGE_AUDIO_FOCUS_NOTIFICATION_VALUE,

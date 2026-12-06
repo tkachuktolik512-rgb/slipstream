@@ -126,6 +126,31 @@ mod tests {
         assert!(request_ui(&m).is_none());
     }
     #[test]
+    fn bmw25_borrow_take_repeat_take_never_returns_screen() {
+        let mut m=controller();
+        let borrow=Resource::borrow(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Anytime);
+        assert!(!change(&mut m,&request(vec![borrow],vec![])).is_error());
+        assert!(!screen_allowed(&m.serialize_to_state()));
+        for _ in 0..3 {
+            let take=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::UserInitiated,ResourceConstraint::Anytime);
+            assert!(!change(&mut m,&request(vec![take],vec![])).is_error());
+            assert!(!screen_allowed(&m.serialize_to_state()));
+            assert!(media_allowed(&m.serialize_to_state()));
+        }
+        // A pending RequestUI candidate doesn't change committed ownership.
+        let candidate=request_ui(&m).expect("permitted explicit UI request");
+        assert!(screen_allowed(&candidate.serialize_to_state()));
+        assert!(!screen_allowed(&m.serialize_to_state()));
+        // A new native Take processed against committed state supersedes it.
+        let take=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Never,ResourceConstraint::Never);
+        assert!(!change(&mut m,&request(vec![take],vec![])).is_error());
+        assert!(request_ui(&m).is_none());
+        assert!(!screen_allowed(&m.serialize_to_state()));
+        assert!(!change(&mut m,&request(vec![Resource::untake(ResourceID::MainScreen)],vec![])).is_error());
+        assert!(screen_allowed(&m.serialize_to_state()));
+        assert!(media_allowed(&m.serialize_to_state()));
+    }
+    #[test]
     fn invalid_change_preserves_state() {
         let mut m=controller();let before=m;
         let mut r=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Anytime,ResourceConstraint::Anytime);

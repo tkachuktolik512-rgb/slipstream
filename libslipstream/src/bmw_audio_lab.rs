@@ -35,7 +35,7 @@ pub(crate) fn adts(out: &mut Vec<u8>, au: &[u8]) {
 
 #[test]
 fn bmw_test12c_stereo_nonzero_rtp_udp() {
-    let bridge=MediaAudio::default();
+    let bridge=MediaAudio::with_profile(crate::media_audio::BufferProfile::Baseline);
     bridge.pending();
     assert!(bridge.accept());
     for i in 0..4 { assert!(bridge.push_pcm(&pcm(i))); }
