@@ -252,7 +252,9 @@ pub enum BmwControlPacket {
     AirplayRetransmit { first: u16, count: u16 },
     AirplayRetransmitReply { bytes: usize },
     RtcpSenderReport { ssrc: u32, ntp: u64, rtp: u32, packets: u32, octets: u32 },
-    RtcpReceiverReport { ssrc: u32, reports: u8 },
+    RtcpReceiverReport { ssrc: u32, reports: u8, first_fraction_lost: Option<u8>,
+        first_extended_sequence: Option<u32>, first_jitter: Option<u32> },
+    RtcpGenericNack { sender_ssrc:u32, media_ssrc:u32, first_pid:u16, first_blp:u16, entries:usize },
     Unknown { packet_type: u8, bytes: usize },
 }
 
@@ -281,6 +283,13 @@ pub fn bmw_decode_control(data: &[u8]) -> Option<BmwControlPacket> {
             Some(BmwControlPacket::AirplaySync {
                 rtp: u32be(data,4)?, ntp: u64be(data,8)?, next_rtp: u32be(data,16)?,
             }),
+        // Shairport Sync sends an eight-byte AirPlay resend request.
+        // Keep the twelve-byte layout already recognized by TEST09B.
+        // Recognition is passive: no retransmission or response is generated.
+        0xd5 if data.len() == 8 =>
+            Some(BmwControlPacket::AirplayRetransmit {
+                first: u16be(data,4)?, count: u16be(data,6)?,
+            }),
         0xd5 if data.len() == 12 =>
             Some(BmwControlPacket::AirplayRetransmit {
                 first: u16be(data,8)?, count: u16be(data,10)?,
@@ -302,8 +311,24 @@ pub fn bmw_decode_control(data: &[u8]) -> Option<BmwControlPacket> {
                 })
             } else {
                 if len < 8 + usize::from(reports)*24 { return None; }
-                Some(BmwControlPacket::RtcpReceiverReport { ssrc: u32be(body,4)?, reports })
+                Some(BmwControlPacket::RtcpReceiverReport {
+                    ssrc: u32be(body,4)?, reports,
+                    first_fraction_lost: if reports>0 {Some(*body.get(12)?)} else {None},
+                    first_extended_sequence: if reports>0 {Some(u32be(body,16)?)} else {None},
+                    first_jitter: if reports>0 {Some(u32be(body,20)?)} else {None},
+                })
             }
+        },
+        // RFC 4585 Generic NACK (RTPFB PT=205, FMT=1).
+        // Accept an unpadded complete packet; do not act on unverified data.
+        205 if data[0]&31 == 1 => {
+            let len=(usize::from(u16be(data,2)?)+1)*4;
+            if data[0]&32!=0 || len!=data.len() || len<16 {return None;}
+            Some(BmwControlPacket::RtcpGenericNack {
+                sender_ssrc:u32be(data,4)?,media_ssrc:u32be(data,8)?,
+                first_pid:u16be(data,12)?,first_blp:u16be(data,14)?,
+                entries:(len-12)/4,
+            })
         },
         0xd2..=0xd6 => None,
         packet_type => Some(BmwControlPacket::Unknown { packet_type, bytes: data.len() }),
