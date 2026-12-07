@@ -344,6 +344,34 @@ impl TunnelControl {
     }
 }
 
+/// Metadata only: preserve every top-level parameter occurrence in wire order.
+/// Do not decode or log its payload (it may contain private call/contact data).
+fn telephony_subscription_fields(msg: &ControlMessage) -> Option<(u16, Vec<(u16,usize)>)> {
+    let opcode=match msg.message_id {
+        ControlMessageId::StartCallStateUpdates=>0x4154,
+        ControlMessageId::StartCommunicationsUpdates=>0x4157,
+        _=>return None,
+    };
+    Some((opcode,msg.parameters.iter().map(|p|(p.id.0,p.data.len())).collect()))
+}
+fn log_telephony_diagnostics(msg:&ControlMessage) {
+    if let Some((opcode,fields))=telephony_subscription_fields(msg) {
+        tracing::info!(message_id=opcode, name=?msg.message_id, parameter_count=fields.len(),
+            "BMW TEST 27: iAP2 telephony subscription RX; no update sent");
+        for (index,(parameter_id,data_length)) in fields.into_iter().enumerate() {
+            tracing::info!(message_id=opcode,index,parameter_id,data_length,
+                "BMW TEST 27: iAP2 telephony parameter");
+        }
+    }
+    if msg.message_id==ControlMessageId::IdentificationInformation {
+        let ids=msg.parameters.get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE);
+        tracing::info!(received_list_valid=ids.is_some(),
+            call_state_update_0x4155=ids.as_ref().map(|v|v.contains(&0x4155)),
+            communications_update_0x4158=ids.as_ref().map(|v|v.contains(&0x4158)),
+            "BMW TEST 27: iAP2 MESSAGES_RECEIVED_FROM_DEVICE telephony support");
+    }
+}
+
 async fn send_control<S>(iap2: &Iap2<S>, message: ControlMessage) -> eyre::Result<()>
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
@@ -400,6 +428,7 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                     };
                     for msg in messages.messages {
                         tracing::info!(id=?msg.message_id, params=msg.parameters.len(), "BMW TEST 10: tunnel control received");
+                        log_telephony_diagnostics(&msg);
                         let Some(state) = control.as_mut() else { continue };
                         let already_ready = state.phase == Phase::Ready;
                         if already_ready && feed.is_some() && matches!(msg.message_id,
@@ -487,6 +516,30 @@ mod tests {
 
     fn data(id: ControlMessageId, bytes: &[u8]) -> ControlMessage {
         ControlMessage::new(id, vec![Parameter::new(ParameterId::AUTH_DATA, bytes)])
+    }
+
+    #[test]
+    fn bmw27_telephony_diagnostics_preserve_all_ids_lengths_and_no_reply() {
+        use ControlMessageId::*;
+        let key=ec_key();
+        let mut state=TunnelControl::new(TunnelPeer{name:"TEST".into(),certificate:certificate(&key)}).unwrap();
+        state.phase=Phase::Ready;
+        // Synthetic fields only; real BMW IDs are not known until capture.
+        for (opcode,id,count) in [(0x4154,StartCallStateUpdates,11usize),(0x4157,StartCommunicationsUpdates,17usize)] {
+            let parameters=(0..count).map(|i|Parameter::new(ParameterId((i%5) as u16),vec![0xa5; i].as_slice())).collect();
+            let msg=ControlMessage::new(id,parameters);
+            let bytes=msg.to_bytes().unwrap();
+            let (_,decoded)=ControlMessage::from_bytes((&bytes,0)).unwrap();
+            let (actual,fields)=telephony_subscription_fields(&decoded).unwrap();
+            assert_eq!(actual,opcode);
+            assert_eq!(fields,(0..count).map(|i|((i%5) as u16,i)).collect::<Vec<_>>());
+            assert!(state.handle(decoded).unwrap().is_empty());
+        }
+        let info=ControlMessage::new(IdentificationInformation,vec![Parameter::new(
+            ParameterId::MESSAGES_RECEIVED_FROM_DEVICE,&[0x41u8,0x55,0x41,0x58][..])]);
+        let ids=info.parameters.get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE).unwrap();
+        assert!(ids.contains(&0x4155)&&ids.contains(&0x4158));
+        assert!(telephony_subscription_fields(&info).is_none());
     }
 
     #[test]
