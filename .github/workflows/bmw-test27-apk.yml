@@ -65,7 +65,7 @@ jobs:
           docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
             -v "$PWD:/src" -w /src -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
             -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
-            slipstream-android-build bash -ec 'cd slipstream-android; gradle --no-daemon :slipstream:testReleaseUnitTest :slipstream:assembleRelease -PpcmBufferExperiment=true -PbmwMediaLatency1000=true'
+            slipstream-android-build bash -ec 'cd slipstream-android; gradle --no-daemon -Pandroid.onlyEnableUnitTestForTheTestedBuildType=false :slipstream:testReleaseUnitTest :slipstream:assembleRelease -PpcmBufferExperiment=true -PbmwMediaLatency1000=true'
       - name: Verify native safety markers
         run: |
           set -euo pipefail
