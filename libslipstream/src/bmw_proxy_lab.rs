@@ -205,6 +205,10 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                         if a.stream_type==StreamType::AltAudio {
                                             assert!(with_alt);
                                             assert_eq!(a.spf,None,"AltAudio descriptor changed");
+                                            assert_eq!(a.audio_latency_ms,100,"AltAudio latency must not change");
+                                            if stats.expected_latency.load(Ordering::Acquire)==1000 {
+                                                if let Some(path)=std::env::var_os("BMW_TEST27_ALT_SETUP_FILE"){std::fs::write(path,&req.payload).unwrap();}
+                                            }
                                             assert_eq!(stats.records.load(Ordering::Acquire),0);
                                             assert_eq!(stats.alt_setups.fetch_add(1,Ordering::AcqRel),0);
                                             response.set_plist(SetupResponse::new(&[
@@ -234,6 +238,9 @@ fn spawn_peer_variant(reject:bool, reject_record:bool, with_alt:bool, keep_alt:b
                                             if let Some(path)=std::env::var_os("BMW_TEST20B_SETUP_FILE") {
                                                 std::fs::write(path,&req.payload).unwrap();
                                             }
+                                        }
+                                        if expected==1000 {
+                                            if let Some(path)=std::env::var_os("BMW_TEST27_SETUP_FILE"){std::fs::write(path,&req.payload).unwrap();}
                                         }
                                         assert_eq!(stats.audio_setups.fetch_add(1,Ordering::AcqRel),0);
                                         if silent_setup { continue; } // Deliberately never answer stream 102.
@@ -512,6 +519,11 @@ async fn bmw26_latency_150ms_bench(){
 async fn bmw26_latency_200ms_bench(){
     runtime_worker_case_latency(true,false,false,false,false,false,200).await;
 }
+#[tokio::test]
+async fn bmw27_latency_1000_bench(){
+    // Same live worker entry point when the release feature is enabled.
+    runtime_worker_case_latency(true,false,false,false,false,false,1000).await;
+}
 async fn runtime_worker_case(keep_alt:bool,reject:bool,silent_setup:bool,silent_feedback:bool,second_record:bool,continuous:bool) {
     runtime_worker_case_latency(keep_alt,reject,silent_setup,silent_feedback,second_record,continuous,100).await;
 }
@@ -600,7 +612,7 @@ async fn runtime_worker_case_latency(keep_alt:bool,reject:bool,silent_setup:bool
         let trial_started=Instant::now();
         let mut worker=if second_record {
             tokio::spawn(crate::bmw_media_output::run_sequence(tx.clone(),output.clone(),true))
-        } else if latency!=100 {
+        } else if latency!=crate::bmw_media_output::MAIN_HIGH_AUDIO_LATENCY_MS {
             tokio::spawn(crate::bmw_media_output::run_latency_bench(tx.clone(),output.clone(),latency))
         } else {
             // Call the exact entry point used by the live Android session.
@@ -705,6 +717,9 @@ async fn runtime_worker_case_latency(keep_alt:bool,reject:bool,silent_setup:bool
         }
         assert_eq!(s.records.load(Ordering::Acquire),if second_record {2} else {1});
         let captured=s.received_aac.lock().unwrap();
+        if latency==1000 {
+            if let Some(path)=std::env::var_os("BMW_TEST27_AAC_FILE"){std::fs::write(path,&*captured).unwrap();}
+        }
         if latency==100 && !second_record && !silent_feedback && !continuous {
             if let Some(path)=std::env::var_os("BMW_TEST21_AAC_FILE"){
                 std::fs::write(path,&*captured).unwrap();

@@ -29,6 +29,11 @@ tasks.register<Exec>("cargoNdk") {
     if (providers.gradleProperty("pcmBufferExperiment").orElse("true").get().toBoolean()) {
         args("--features", "pcm-buffer-experiment")
     }
+    // TEST27 changes the advertised MainHighAudio latency only.
+    // -PbmwMediaLatency1000=false restores the TEST26 100ms setting.
+    if (providers.gradleProperty("bmwMediaLatency1000").orElse("true").get().toBoolean()) {
+        args("--features", "bmw-media-latency-1000")
+    }
     outputs.dir(nativeLibs)
     // Cargo knows what's changed.
     outputs.upToDateWhen { false }

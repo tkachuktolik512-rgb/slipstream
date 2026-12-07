@@ -11,6 +11,7 @@ crate-type = ["cdylib", "rlib"]
 
 [features]
 pcm-buffer-experiment = ["libslipstream/pcm-buffer-experiment"]
+bmw-media-latency-1000 = ["libslipstream/bmw-media-latency-1000"]
 
 [dependencies]
 backon = "1.6.0"

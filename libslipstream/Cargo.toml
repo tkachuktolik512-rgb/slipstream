@@ -10,6 +10,7 @@ path = "src/lib.rs"
 
 [features]
 pcm-buffer-experiment = []
+bmw-media-latency-1000 = []
 
 [dependencies]
 btuuid = "0.1.1"

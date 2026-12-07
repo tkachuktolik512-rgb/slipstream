@@ -161,9 +161,13 @@ pub(crate) async fn observe_after_teardown(
     }
 }
 
+// Build-time independent experiment. No changes to PCM/encoder/RTP pacing.
+pub(crate) const MAIN_HIGH_AUDIO_LATENCY_MS:u64=if cfg!(feature="bmw-media-latency-1000"){1000}else{100};
+
 pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre::Result<()> {
     // TEST21: initial session RECORD already succeeded. Do not repeat it.
-    run_sequence(tx,output,false).await
+    tracing::info!(audio_latency_ms=MAIN_HIGH_AUDIO_LATENCY_MS,"BMW TEST 27: MainHighAudio SETUP latency");
+    run_with_latency(tx,output,false,Duration::from_millis(MAIN_HIGH_AUDIO_LATENCY_MS)).await
 }
 
 pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Output>, second_record:bool)->eyre::Result<()> {
@@ -173,7 +177,7 @@ pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Outpu
 // This alternative is only exposed in the host regression binary.
 #[cfg(test)]
 pub(crate) async fn run_latency_bench(tx:AirPlayTransmitterProxyRef,output:Arc<Output>,ms:u64)->eyre::Result<()> {
-    assert!(matches!(ms,150|200));
+    assert!(matches!(ms,100|150|200|1000));
     run_with_latency(tx,output,false,Duration::from_millis(ms)).await
 }
 
