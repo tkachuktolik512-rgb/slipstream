@@ -1,0 +1,105 @@
+name: BMW TEST 27 - nowplaying and 1000ms media latency
+on:
+  push:
+    branches: [bmw-test-27]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check project
+        run: python3 slipstream-android/check-builds.py
+      - name: Actual JSSE TLS concurrency and fresh-session regression
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/aa-tls"
+          keytool -genkeypair -alias bench -keyalg RSA -keysize 2048 -validity 2 -dname "CN=localhost" -storetype PKCS12 -keystore "$RUNNER_TEMP/aa-tls/test.p12" -storepass testpass -keypass testpass -noprompt
+          javac -d "$RUNNER_TEMP/aa-tls" slipstream-android/app/src-generic-java/io/github/cfraz89/slipstream/aa/AaTlsRecords.java slipstream-android/tests/AaTlsRecordsTest.java
+          java -cp "$RUNNER_TEMP/aa-tls" io.github.cfraz89.slipstream.aa.AaTlsRecordsTest "$RUNNER_TEMP/aa-tls/test.p12"
+      - name: Free disk space
+        run: sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/share/boost
+      - name: Build upstream toolchain
+        run: docker build -t slipstream-android-build -f slipstream-android/Containerfile slipstream-android
+      - name: Full library regression tests before APK
+        run: |
+          mkdir -p "$HOME/.gradle" "$HOME/.cargo"
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp -e BMW14_EXPECT_FEEDBACK=1 -e BMW_TEST17B_AAC_FILE=/src/target/bmw17b.aac -e BMW_TEST20B_SETUP_FILE=/src/target/bmw20b-setup.bplist -e BMW_TEST21_AAC_FILE=/src/target/bmw21.aac -e BMW_TEST26_AAC_FILE=/src/target/bmw26.aac -e BMW_TEST27_SETUP_FILE=/src/target/bmw27-setup.bplist -e BMW_TEST27_ALT_SETUP_FILE=/src/target/bmw27-alt-setup.bplist -e BMW_TEST27_AAC_FILE=/src/target/bmw27.aac \
+            -v "$PWD:/src" -w /src \
+            -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
+            -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
+            slipstream-android-build bash -ec 'cargo fetch --locked --target aarch64-linux-android; python3 slipstream-android/bmw-test02-keepalive.py; python3 slipstream-android/bmw-test14-feedback.py; python3 slipstream-android/bmw-test14-host-crypto.py; cargo test --locked -p libslipstream --lib -- --nocapture; cargo test --locked -p libslipstream --features pcm-buffer-experiment,bmw-media-latency-1000 --lib -- --nocapture; cargo test --locked -p slipstream-android --features pcm-buffer-experiment,bmw-media-latency-1000 --lib -- --nocapture'
+      - name: Independently decode captured SETUP plist
+        run: python3 slipstream-android/check-bmw20b-wire.py target/bmw20b-setup.bplist
+      - name: Decode actual TEST17B worker RTP capture
+        run: |
+          command -v ffmpeg || (sudo apt-get update && sudo apt-get install -y ffmpeg)
+          ffmpeg -v error -y -i target/bmw17b.aac -c:a pcm_s16le target/bmw17b.wav
+          python3 slipstream-android/check-bmw-media.py target/bmw17b.wav 0.25
+      - name: Independently decode new single-RECORD RTP capture
+        run: |
+          ffmpeg -v error -y -i target/bmw21.aac -c:a pcm_s16le target/bmw21.wav
+          python3 slipstream-android/check-bmw-media.py target/bmw21.wav 0.25
+      - name: Independent decode of TEST26 known PCM with 200ms prebuffer
+        run: |
+          ffmpeg -v error -y -i target/bmw26.aac -c:a pcm_s16le target/bmw26.wav
+          python3 slipstream-android/check-bmw-media.py target/bmw26.wav 1.0
+          python3 slipstream-android/check-bmw26-signal.py target/bmw26.wav
+      - name: Independently verify TEST27 real 102 and 101 SETUP descriptors and decode RTP
+        run: |
+          set -euo pipefail
+          python3 slipstream-android/check-bmw20b-wire.py target/bmw27-setup.bplist 1000
+          python3 - <<'PY'
+          import plistlib
+          a=plistlib.load(open("target/bmw27-alt-setup.bplist","rb"))["streams"]
+          assert len(a)==1 and a[0]["type"]==101 and a[0]["audioLatencyMs"]==100
+          print("TEST27 AltAudio actual SETUP:", a)
+          PY
+          ffmpeg -v error -y -i target/bmw27.aac -c:a pcm_s16le target/bmw27.wav
+          python3 slipstream-android/check-bmw-media.py target/bmw27.wav 0.25
+      - name: Android unit-test task and assemble APK only after successful native tests and decoded RTP
+        run: |
+          docker run --rm --user "$(id -u):$(id -g)" -e HOME=/tmp \
+            -v "$PWD:/src" -w /src -v "$HOME/.gradle:/gradle" -e GRADLE_USER_HOME=/gradle \
+            -v "$HOME/.cargo:/cargo" -e CARGO_HOME=/cargo \
+            slipstream-android-build bash -ec 'cd slipstream-android; gradle --no-daemon :slipstream:testReleaseUnitTest :slipstream:assembleRelease -PpcmBufferExperiment=true -PbmwMediaLatency1000=true'
+      - name: Verify native safety markers
+        run: |
+          set -euo pipefail
+          unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
+          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder" "BMW TEST 10: tunnel control queued" "BMW TEST 10: WiFi peer proof verified" "BMW TEST 10: ChangeModes transaction" "BMW TEST 10: reasserting negotiated modes after tunnel proof" "BMW CHECK: manual guard reset; one attempt permitted" "BMW TEST 12D: audio readiness snapshot (no new SETUP)" "BMW TEST 13B: metadata gate open after stable video and mode acknowledgment" "BMW TEST 13B: subscribed playback metadata queued" "Java_io_github_cfraz89_slipstream_Native_updateNowPlaying" "Java_io_github_cfraz89_slipstream_Native_pushMediaAudio" "BMW TEST 22: retaining AltAudio during automatic one-shot MainHighAudio" "BMW TEST 24: media worker failed; preserve control session if transport alive; no retry" "BMW TEST 24: screen yielded; retain CarPlay and audio" "BMW TEST 24: screen returned; request fresh keyframe" "BMW TEST 24: explicit RequestUI modesChanged acknowledged" "BMW TEST 24: RequestSiri unsupported; RTSP 501" "BMW TEST 24: media resource mute transition" "BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released" "BMW TEST 21: SETUP acknowledged; no second RECORD; PCM gate open" "BMW TEST21: first MainHighAudio RTP UDP submission succeeded" "BMW TEST 22: continuous media; no fixed playback deadline" "BMW TEST 22: automatic media request accepted locally" "BMW TEST 23: PCM buffer statistics" "BMW TEST 25: PCM prebuffer ready" "BMW TEST 25: audio scheduler statistics" "BMW TEST 25: video RESOURCE_YIELDED" "BMW TEST 25: video STREAMING; fresh IDR and config queued" "Experimental300" "BMW TEST 23: RTP statistics stream=" "BMW TEST 26: RequestUI RX" "BMW TEST 26: native overlay guard" "BMW TEST 26: RTCP RX" "BMW TEST 26: RTP pacing" "BMW TEST 26: encoder ring" "BMW TEST 26: receiver clock" "BMW TEST 26: NTP timing" "BMW TEST 27: MainHighAudio SETUP latency" "BMW TEST 27: iAP2 telephony parameter" "BMW TEST 27: iAP2 MESSAGES_RECEIVED_FROM_DEVICE telephony support" "BMW TEST20: feedback timeout; waiting for independent SETUP deadline" "BMW TEST20B: media samples per access unit"; do
+            grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
+          done
+      - name: Verify packaged Android Auto diagnostic markers
+        run: |
+          python3 - <<'PY'
+          import zipfile
+          with zipfile.ZipFile("target/gradle/slipstream/outputs/apk/release/slipstream-release.apk") as apk:
+              dex = b"".join(apk.read(n) for n in apk.namelist() if n.startswith("classes") and n.endswith(".dex"))
+              for marker in (b"BMW TEST 17B: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; gated bridge", b"BMW TEST 17A: AA MEDIA start session=", b"nonzeroSamples=", b"ackFailures=", b"forwarded=", b"TEST23 AA phase VERSION_REQUEST", b"TEST23 AA cleanup complete", b"TEST23 AA focus response=", b"TEST25 AA focus loss; stale PCM flushed", b"intentional display close or source switch", b"TEST27 AA read timeout phase=", b"TEST27 AA retry delay generation="):
+                  assert marker in dex, f"Missing diagnostic marker: {marker!r}"
+              assert b"Audio trial TEST 21 (parked only)" not in dex
+              assert b"io.github.cfraz89.slipstream.AUDIO_PROBE17B" not in dex
+          PY
+      - name: Verify APK signature
+        run: |
+          docker run --rm -v "$PWD:/src" -w /src slipstream-android-build \
+            /opt/android-sdk/build-tools/36.0.0/apksigner verify --print-certs \
+            target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
+      - name: Record exact APK provenance
+        run: |
+          set -euo pipefail
+          apk=target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
+          printf 'commit=%s\nversion=0.6.1-bmw-test27\nMainHighAudio=1000ms\nAltAudio=100ms\nPCM=200/300ms\n' "$GITHUB_SHA" > target/bmw27-build-info.txt
+          sha256sum "$apk" >> target/bmw27-build-info.txt
+          cat target/bmw27-build-info.txt
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Slipstream-BMW-TEST27
+          path: |
+            target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
+            target/bmw27-build-info.txt
+          if-no-files-found: error
