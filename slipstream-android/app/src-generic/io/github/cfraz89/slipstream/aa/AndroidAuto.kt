@@ -149,10 +149,12 @@ object AndroidAuto {
                     return
                 }
                 val socket = Socket()
+                val attemptAt = SystemClock.elapsedRealtime()
                 try {
                     socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
                     if (!current(gen)) return
                     AaLog.i("Connected to Android Auto's head unit server; TEST23 generation=$gen recovery=$failures")
+                    AaLog.i("TEST27 AA TCP connect generation=$gen elapsedMs=${SystemClock.elapsedRealtime() - attemptAt}")
                     tries = 0
                     found(context, true)
                     connectedBefore = true
@@ -188,7 +190,9 @@ object AndroidAuto {
                     try { socket.close() } catch (ignored: IOException) {}
                 }
                 if (!current(gen)) return
-                Thread.sleep(RETRY_MS * (1L shl failures.coerceIn(0, 2)))
+                val retryDelay = RETRY_MS * (1L shl failures.coerceIn(0, 2))
+                AaLog.i("TEST27 AA retry delay generation=$gen failures=$failures delayMs=$retryDelay")
+                Thread.sleep(retryDelay)
             }
         } catch (ignored: InterruptedException) {
             Thread.currentThread().interrupt()

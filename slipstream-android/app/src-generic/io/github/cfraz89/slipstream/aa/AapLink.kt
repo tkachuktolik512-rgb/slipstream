@@ -46,6 +46,8 @@ class AapLink(private val socket: Socket, context: Context) {
     private val records = AaTlsRecords(engine, output)
     @Volatile private var authenticated = false
     @Volatile private var closed = false
+    @Volatile private var diagnosticPhase = "NEW"
+    private var handshakeStartedNs = 0L
     private val netBuffer = ByteBuffer.allocateDirect(engine.session.packetBufferSize)
     private val appBuffer = ByteBuffer.allocateDirect(maxOf(AapMessage.BUFFER_LENGTH, engine.session.applicationBufferSize + 50))
     private val header = ByteArray(4)
@@ -59,6 +61,8 @@ class AapLink(private val socket: Socket, context: Context) {
 
     /** Version exchange, TLS, then authentication complete. False on any failure. */
     fun handshake(): Boolean {
+        handshakeStartedNs = System.nanoTime()
+        diagnosticPhase = "VERSION_RESPONSE_WAIT"
         AaLog.i("TEST23 AA phase VERSION_REQUEST")
         if (!send(AapMessage.VERSION_REQUEST, AapMessage.VERSION_REQUEST.size)) return false
         val response = readPlain() ?: return false
@@ -66,7 +70,9 @@ class AapLink(private val socket: Socket, context: Context) {
             AaLog.e("Expected a version response, got type ${response.first}")
             return false
         }
+        diagnosticPhase = "TLS_HANDSHAKE"
         AaLog.i("TEST23 AA phase VERSION_RESPONSE; TLS handshake starting")
+        AaLog.i("TEST27 AA version response elapsedMs=${(System.nanoTime() - handshakeStartedNs) / 1_000_000L}")
         engine.beginHandshake()
         val deadline = System.nanoTime() + HANDSHAKE_TIMEOUT_MS * 1_000_000L
         var pending = ByteArray(0)
@@ -124,6 +130,8 @@ class AapLink(private val socket: Socket, context: Context) {
         }
         if (!send(AapMessage.AUTH_COMPLETE, AapMessage.AUTH_COMPLETE.size)) return false
         authenticated = true
+        diagnosticPhase = "AUTHENTICATED"
+        AaLog.i("TEST27 AA handshake completed elapsedMs=${(System.nanoTime() - handshakeStartedNs) / 1_000_000L}")
         AaLog.i("Handshake done; TEST23 AA phase AUTH_COMPLETE protocol=${engine.session.protocol}")
         return true
     }
@@ -223,8 +231,10 @@ class AapLink(private val socket: Socket, context: Context) {
         true
     } catch (e: SocketTimeoutException) {
         AaLog.w("Android Auto went quiet")
+        AaLog.w("TEST27 AA read timeout phase=$diagnosticPhase authenticated=$authenticated expectedBytes=$length timeoutMs=$READ_TIMEOUT_MS elapsedMs=${(System.nanoTime() - handshakeStartedNs) / 1_000_000L}")
         false
     } catch (e: IOException) {
+        AaLog.i("TEST27 AA read ended phase=$diagnosticPhase authenticated=$authenticated closed=$closed kind=${e.javaClass.simpleName}")
         false
     }
 
