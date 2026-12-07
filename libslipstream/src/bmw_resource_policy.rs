@@ -13,11 +13,11 @@ pub(crate) fn media_allowed(state: &AirPlayModeState) -> bool {
         state.speech.entity == EntityEnum::None && state.phone_call == EntityEnum::None
 }
 
-// A missing or explicitly empty URL is a foreground request. CatPlay
-// discussion #2 contains a real empty-string requestUI. Nonempty deep
-// links are not interpreted as foreground permission or opened on Android.
+// TEST27: exact BMW nowplaying: foreground intent, in addition to the
+// existing absent/empty request. This restores the projection, not a deep
+// link into an AA media app; no arbitrary Android URL or intent is opened.
 pub(crate) fn foreground_url(url: Option<&str>) -> bool {
-    matches!(url,None|Some(""))
+    matches!(url,None|Some("")|Some("nowplaying:"))
 }
 
 // Preserve the library's rejection of Borrow by the existing owner.
@@ -193,7 +193,7 @@ mod tests {
     #[test]
     fn bmw26_request_ui_empty_only() {
         for url in [None,Some("")] {assert!(foreground_url(url));}
-        for url in [" ","carplay:","nowplaying:","maps:/car/instrumentcluster/map","https://example.invalid","intent:"] {
+        for url in [" ","carplay:","nowplaying:extra","NowPlaying:","nowplaying:?q=1","nowmusic:","maps:/car/instrumentcluster/map","https://example.invalid","intent:"] {
             assert!(!foreground_url(Some(url)));
         }
     }
@@ -226,6 +226,50 @@ mod tests {
         assert!(!screen_allowed(&m.serialize_to_state())); // no ACK yet
         assert!(screen_allowed(&candidate.serialize_to_state()));
         assert!(media_allowed(&candidate.serialize_to_state()));
+    }
+    #[test]
+    fn bmw27_nowplaying_wire_and_speech_return_sequence() {
+        use catplay_carplay::msg::Command;
+        // Independent Python plistlib bplist encoding of the exact URL.
+        let bytes=[98,112,108,105,115,116,48,48,210,1,2,3,6,86,112,97,114,97,109,115,84,116,121,112,101,209,4,5,83,117,114,108,91,110,111,119,112,108,97,121,105,110,103,58,89,114,101,113,117,101,115,116,85,73,8,13,20,25,28,32,44,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,54];
+        let Command::RequestUI(ui)=Command::deserialize(&bytes).unwrap() else {panic!("wrong command");};
+        assert_eq!(ui.url.as_deref(),Some("nowplaying:"));
+        assert!(foreground_url(ui.url.as_deref()));
+        let mut m=controller();
+        let mut overlay=NativeOverlay::default();
+        // User-supplied TEST26 chronology: Prewarm (no mode change), speech,
+        // audio Borrow, screen Take, audio Unborrow, speech None, RequestUI.
+        // Transfer constraints are conservative synthetic values because the
+        // raw TEST26 archives are not available in this chat.
+        let steps=[
+            request(vec![],vec![AppState::speech(SpeechMode::RecognizingSpeech)]),
+            request(vec![Resource::borrow(ResourceID::MainAudio,ResourceTransferPriority::UserInitiated,ResourceConstraint::Anytime)],vec![]),
+            request(vec![Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::UserInitiated,ResourceConstraint::Anytime)],vec![]),
+            request(vec![Resource::unborrow(ResourceID::MainAudio)],vec![]),
+            request(vec![],vec![AppState::speech(SpeechMode::None)]),
+        ];
+        for (i,req) in steps.iter().enumerate(){
+            let before=m;
+            let ok=!change(&mut m,req).is_error();assert!(ok);
+            overlay.observe(&before,req,ok);
+            if i<4 {assert!(!media_allowed(&m.serialize_to_state()));assert!(request_ui(&m).is_none());}
+        }
+        assert!(media_allowed(&m.serialize_to_state()));
+        assert!(!screen_allowed(&m.serialize_to_state()));
+        assert!(!overlay.blocks_ui());
+        let candidate=request_ui(&m).expect("permitted foreground");
+        assert!(!screen_allowed(&m.serialize_to_state())); // until RTSP ACK
+        assert!(screen_allowed(&candidate.serialize_to_state()));
+        assert_eq!(candidate.main_audio,m.main_audio);
+        // Camera borrowing, permanent Never, and phone calls must still block.
+        let mut camera=controller();
+        assert!(!change(&mut camera,&request(vec![Resource::borrow(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Never)],vec![])).is_error());
+        assert!(request_ui(&camera).is_none());
+        assert!(!change(&mut m,&request(vec![Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Never,ResourceConstraint::Never)],vec![])).is_error());
+        assert!(request_ui(&m).is_none());
+        let mut call=controller();
+        assert!(!change(&mut call,&request(vec![],vec![AppState::new(AppStateEnum::PhoneCall,true)])).is_error());
+        assert!(request_ui(&call).is_none());
     }
     #[test]
     fn invalid_change_preserves_state() {
