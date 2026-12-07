@@ -13,6 +13,34 @@ pub(crate) fn media_allowed(state: &AirPlayModeState) -> bool {
         state.speech.entity == EntityEnum::None && state.phone_call == EntityEnum::None
 }
 
+// A missing or explicitly empty URL is a foreground request. CatPlay
+// discussion #2 contains a real empty-string requestUI. Nonempty deep
+// links are not interpreted as foreground permission or opened on Android.
+pub(crate) fn foreground_url(url: Option<&str>) -> bool {
+    matches!(url,None|Some(""))
+}
+
+// Preserve the library's rejection of Borrow by the existing owner.
+// A rejected own-screen Borrow can still signal a native overlay attempt;
+// block foreground requests until an explicit Unborrow/Untake is accepted.
+#[derive(Default)]
+pub(crate) struct NativeOverlay { outstanding: bool }
+impl NativeOverlay {
+    pub fn observe(&mut self, before: &ResourceController, change: &ChangeModes, accepted: bool) {
+        for r in &change.resources {
+            if r.resource_id != ResourceID::MainScreen {continue;}
+            if !accepted && r.transfer_type==ResourceTransferType::Borrow &&
+                before.screen.owner()==EntityEnum::Accessory {
+                self.outstanding=true;
+            }
+            if accepted && matches!(r.transfer_type,ResourceTransferType::Unborrow|ResourceTransferType::Untake) {
+                self.outstanding=false;
+            }
+        }
+    }
+    pub fn blocks_ui(&self)->bool {self.outstanding}
+}
+
 // A no-URL RequestUI from the head unit is an explicit foreground request,
 // not a timer-based attempt to steal the display. Never override Never,
 // a borrowed display (camera etc.), or an active native call/speech.
@@ -149,6 +177,55 @@ mod tests {
         assert!(!change(&mut m,&request(vec![Resource::untake(ResourceID::MainScreen)],vec![])).is_error());
         assert!(screen_allowed(&m.serialize_to_state()));
         assert!(media_allowed(&m.serialize_to_state()));
+    }
+    #[test]
+    fn bmw26_request_ui_wire_formats(){
+        use catplay_carplay::msg::Command;
+        // Independent plistlib bplist fixtures, not a round-trip of our own encoder.
+        let missing=[98,112,108,105,115,116,48,48,209,1,2,84,116,121,112,101,89,114,101,113,117,101,115,116,85,73,8,11,16,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,26];
+        let empty=[98,112,108,105,115,116,48,48,210,1,2,3,6,86,112,97,114,97,109,115,84,116,121,112,101,209,4,5,83,117,114,108,80,89,114,101,113,117,101,115,116,85,73,8,13,20,25,28,32,33,0,0,0,0,0,0,1,1,0,0,0,0,0,0,0,7,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,43];
+        for (bytes,expected) in [(&missing[..],None),(&empty[..],Some(""))] {
+            let Command::RequestUI(ui)=Command::deserialize(bytes).unwrap() else {panic!("wrong command");};
+            assert_eq!(ui.url.as_deref(),expected);
+            assert!(foreground_url(ui.url.as_deref()));
+        }
+    }
+    #[test]
+    fn bmw26_request_ui_empty_only() {
+        for url in [None,Some("")] {assert!(foreground_url(url));}
+        for url in [" ","carplay:","nowplaying:","maps:/car/instrumentcluster/map","https://example.invalid","intent:"] {
+            assert!(!foreground_url(Some(url)));
+        }
+    }
+    #[test]
+    fn bmw26_observed_borrow_take_failed_borrow_unborrow_request_ui(){
+        let mut m=controller();let mut overlay=NativeOverlay::default();
+        // Real TEST25 16:34:19.418 / 16:34:21.747: NiceToHave + Anytime.
+        let borrow=||Resource::borrow(ResourceID::MainScreen,ResourceTransferPriority::NiceToHave,ResourceConstraint::Anytime);
+        let take=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::UserInitiated,ResourceConstraint::Anytime);
+        // 16:34:21.088 repeated Take also succeeded in the raw log.
+        for r in [borrow(),take.clone(),take] {
+            let req=request(vec![r],vec![]);let before=m;
+            let ok=!change(&mut m,&req).is_error();assert!(ok);
+            overlay.observe(&before,&req,ok);
+            assert!(!screen_allowed(&m.serialize_to_state()));
+        }
+        let req=request(vec![borrow()],vec![]);let before=m;
+        let ok=!change(&mut m,&req).is_error();assert!(!ok);
+        overlay.observe(&before,&req,ok);assert!(overlay.blocks_ui());
+        assert_eq!(m,before);
+        let req=request(vec![Resource::unborrow(ResourceID::MainScreen)],vec![]);
+        let before=m;let ok=!change(&mut m,&req).is_error();assert!(ok);
+        overlay.observe(&before,&req,ok);assert!(!overlay.blocks_ui());
+        assert!(!screen_allowed(&m.serialize_to_state()));
+        // The raw log contains only has_url=true. Empty is a documented
+        // candidate from another implementation, not a recovered BMW URL.
+        assert!(foreground_url(Some("")));
+        let candidate=request_ui(&m).expect("permitted foreground candidate");
+        assert!(!screen_allowed(&m.serialize_to_state())); // no ACK yet
+        assert!(screen_allowed(&candidate.serialize_to_state()));
+        assert!(media_allowed(&candidate.serialize_to_state()));
     }
     #[test]
     fn invalid_change_preserves_state() {

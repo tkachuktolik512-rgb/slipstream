@@ -911,6 +911,7 @@ async fn handle_accessory_commands(
     // Separate acknowledgment for an explicit screen foreground request.
     type UiPending = (std::pin::Pin<Box<catplay_carplay::rtsp_frame::RtspFuture>>, ResourceController);
     let mut pending_ui: Option<UiPending> = None;
+    let mut native_overlay=crate::bmw_resource_policy::NativeOverlay::default();
     let mut claimed = false;
     let mut tick = tokio::time::interval(Duration::from_millis(200));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1000,10 +1001,16 @@ async fn handle_accessory_commands(
                 // Keep the latest actual arbitration state; never restore an
                 // obsolete screen grant on a late response.
                 let ui_was_pending = pending_ui.is_some();
+                let before_controller=modes;
                 let before = modes.serialize_to_state();
                 let resp = if legacy_bmw { crate::bmw_resource_policy::change(&mut modes, change) }
                     else { modes.process_request_to_response(change) };
                 let after = modes.serialize_to_state();
+                if legacy_bmw {
+                    native_overlay.observe(&before_controller,change,!resp.is_error());
+                    if native_overlay.blocks_ui() {pending_ui.take();}
+                    tracing::info!(native_overlay_pending=native_overlay.blocks_ui(),"BMW TEST 26: native overlay guard");
+                }
                 tracing::info!(?before, ?change, ?after, ?resp, "BMW TEST 10: ChangeModes transaction");
                 if !resp.is_error() && pending.is_some() {
                     // A receiver transaction supersedes the pending local
@@ -1034,15 +1041,23 @@ async fn handle_accessory_commands(
                 }
             }
             Command::RequestUI(ui) if legacy_bmw => {
-                tracing::info!(has_url=ui.url.is_some(),pending_ui=pending_ui.is_some(),state=?modes.serialize_to_state(),"BMW TEST 25: RequestUI RX");
-                // Source evidence: receiver requestUI is a foreground nudge.
-                // Deep links are not implemented. Respect the current constraints.
-                if ui.url.is_some() {
-                    tracing::info!("BMW TEST 24: RequestUI URL unsupported");
+                let url=ui.url.as_deref();
+                let foreground=crate::bmw_resource_policy::foreground_url(url);
+                // Only known-safe fixed values are logged. Never dump a URL
+                // path/query, which could contain private app or location data.
+                let url_kind=match url {
+                    None=>"absent",Some("")=>"empty",Some("nowplaying:")=>"nowplaying:",
+                    Some("nowmusic:")=>"nowmusic:",Some("carplay:")=>"carplay:",
+                    Some(_)=>"other_nonempty",
+                };
+                tracing::info!(url_kind,url_bytes=url.map(str::len),foreground,pending_ui=pending_ui.is_some(),
+                    native_overlay_pending=native_overlay.blocks_ui(),state=?modes.serialize_to_state(),"BMW TEST 26: RequestUI RX");
+                if !foreground {
+                    tracing::info!("BMW TEST 26: nonempty RequestUI URL unsupported");
                     cmd.respond_status(HttpStatus::NotImplemented);
                     continue;
                 }
-                if pending_ui.is_some() || pending.is_some() {
+                if native_overlay.blocks_ui() || pending_ui.is_some() || pending.is_some() {
                     cmd.respond_status(HttpStatus::Conflict);
                     continue;
                 }
