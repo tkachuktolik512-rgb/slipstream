@@ -97,6 +97,7 @@ impl AudioRecorder for Recorder {
             let mut stats_at=Instant::now();
             let mut previous_tick:Option<Instant>=None;
             let mut late_ticks=0u64;let mut max_tick_gap_ms=0u64;let mut sink_full_ticks=0u64;
+            let mut encoder_input_frames=0u64;let mut encoder_write_ticks=0u64;let mut min_sink_writable=usize::MAX;
             loop {
                 tokio::select!{biased;_=stop.cancelled()=>break,_=tick.tick()=>{}}
                 let now=Instant::now();
@@ -108,13 +109,14 @@ impl AudioRecorder for Recorder {
                 previous_tick=Some(now);
                 if stats_at.elapsed()>=Duration::from_secs(5) {
                     bridge.log_stats();
-                    tracing::info!(estimated_missed_ticks=late_ticks,max_tick_gap_ms,sink_full_ticks,
+                    tracing::info!(estimated_missed_ticks=late_ticks,max_tick_gap_ms,sink_full_ticks,encoder_input_frames,encoder_write_ticks,min_sink_writable,
                         "BMW TEST 25: audio scheduler statistics");
                     stats_at=Instant::now();
                 }
                 let Ok(mut s)=sink.lock()else{break};
                 if stop.is_cancelled(){break;}
-                if s.writable()>=882 {
+                let writable=s.writable();min_sink_writable=min_sink_writable.min(writable);
+                if writable>=882 {
                     let mut pcm=bridge.tick();
                     // Diagnostic volume cap; retain both channels independently.
                     for v in &mut pcm {*v/=4;}
@@ -123,6 +125,7 @@ impl AudioRecorder for Recorder {
                         tracing::info!("BMW TEST 17B: nonzero PCM written to encoder");
                     }
                     s.write(&pcm);
+                    encoder_input_frames+=441;encoder_write_ticks+=1;
                 } else {sink_full_ticks+=1;}
             }
         }));
@@ -164,6 +167,17 @@ pub(crate) async fn run(tx:AirPlayTransmitterProxyRef, output:Arc<Output>)->eyre
 }
 
 pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Output>, second_record:bool)->eyre::Result<()> {
+    run_with_latency(tx,output,second_record,Duration::from_millis(100)).await
+}
+
+// This alternative is only exposed in the host regression binary.
+#[cfg(test)]
+pub(crate) async fn run_latency_bench(tx:AirPlayTransmitterProxyRef,output:Arc<Output>,ms:u64)->eyre::Result<()> {
+    assert!(matches!(ms,150|200));
+    run_with_latency(tx,output,false,Duration::from_millis(ms)).await
+}
+
+async fn run_with_latency(tx:AirPlayTransmitterProxyRef, output:Arc<Output>, second_record:bool, latency:Duration)->eyre::Result<()> {
     use eyre::eyre;
     let gate=CancellationToken::new();
     let _stop=output.stop.clone().drop_guard();
@@ -178,7 +192,7 @@ pub(crate) async fn run_sequence(tx:AirPlayTransmitterProxyRef, output:Arc<Outpu
     let audio=tokio::select!{
         biased;
         _=output.stop.cancelled()=>return Err(eyre!("media cancelled")),
-        v=tokio::time::timeout(Duration::from_secs(6),tx.setup_audio(Duration::from_millis(100),
+        v=tokio::time::timeout(Duration::from_secs(6),tx.setup_audio(latency,
             StreamType::MainHighAudio,AudioFormat::AAC_LC_44100_STEREO,AudioType::Media,None,Box::new(recorder)))=>v??,
     };
     tracing::info!("BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released");

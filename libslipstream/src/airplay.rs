@@ -1352,7 +1352,7 @@ mod tests {
             ssrc:7, ntp:42, rtp:480, packets:1, octets:60,
         }));
         let rr = [0x80,201,0,1,0,0,0,7];
-        assert_eq!(parse(&rr), Some(P::RtcpReceiverReport { ssrc:7, reports:0 }));
+        assert_eq!(parse(&rr), Some(P::RtcpReceiverReport { ssrc:7, reports:0, first_fraction_lost:None, first_extended_sequence:None, first_jitter:None }));
         for packet in [&sync[..], &timing[..], &resend[..], &reply[..], &sr[..], &rr[..]] {
             for n in 0..packet.len() {
                 assert_eq!(parse(&packet[..n]), None, "truncated control packet: {n}");
