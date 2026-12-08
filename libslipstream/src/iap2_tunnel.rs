@@ -334,18 +334,6 @@ impl TunnelControl {
             (Phase::Ready, StartNowPlayingUpdates) => {
                 Ok(vec![ControlMessage::now_playing_update()])
             }
-            // TEST 27R only: a conservative, synthetic idle/no-call fixture.
-            // Never enable call controls or manufacture contact/network information.
-            (Phase::Ready, StartCallStateUpdates) if self.accepts(0x4155) => {
-                Ok(telephony_test_reply(&msg).into_iter().collect())
-            }
-            (Phase::Ready, StartCommunicationsUpdates) if self.accepts(0x4158) => {
-                Ok(telephony_test_reply(&msg).into_iter().collect())
-            }
-            (Phase::Ready, StopCallStateUpdates | StopCommunicationsUpdates) => {
-                tracing::info!(?id, "BMW TEST 27R: telephony subscription stopped; no periodic updates");
-                Ok(Vec::new())
-            }
             // No WiFi credential re-request, fabricated authentication success,
             // or guessed replies to unsupported subscriptions.
             _ => {
@@ -368,6 +356,7 @@ fn telephony_subscription_fields(msg: &ControlMessage) -> Option<(u16, Vec<(u16,
 }
 /// TEST 27R: explicitly synthetic idle fixture, for a parked test with no active calls.
 /// A subscription requests fields, not an obligation to invent every optional value.
+#[cfg(test)]
 fn telephony_test_reply(msg: &ControlMessage) -> Option<ControlMessage> {
     use ControlMessageId::*;
     let (expected, reply_id, reply_fields): (&[u16], _, &[u16]) = match msg.message_id {
@@ -421,7 +410,8 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 /// Reuse the existing link layer, but actively negotiate the control session
 /// on BMW once the accessory has opened its WiFi tunnel.
 pub(crate) async fn run<S>(iap2: Iap2<S>, peer: Option<TunnelPeer>, ready: CancellationToken,
-    feed: Option<crate::now_playing::Feed>, metadata_gate: CancellationToken)
+    feed: Option<crate::now_playing::Feed>, metadata_gate: CancellationToken,
+    telephony: Option<crate::telephony::Feed>)
 where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let mut control = match peer {
@@ -443,6 +433,10 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
     let session_id = iap2.control_session_id().await.ok();
     let mut subscription = crate::now_playing::Subscription::default();
     let mut metadata_failed = false;
+    let mut phone_subscription = crate::telephony::Subscription::default();
+    let mut phone_failed = false;
+    let mut phone_tick = tokio::time::interval(Duration::from_millis(500));
+    phone_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut metadata_tick = tokio::time::interval(Duration::from_secs(2));
     metadata_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -466,6 +460,22 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                         log_telephony_diagnostics(&msg);
                         let Some(state) = control.as_mut() else { continue };
                         let already_ready = state.phase == Phase::Ready;
+                        if already_ready && matches!(msg.message_id,
+                            ControlMessageId::StartCallStateUpdates | ControlMessageId::StopCallStateUpdates |
+                            ControlMessageId::StartCommunicationsUpdates | ControlMessageId::StopCommunicationsUpdates) {
+                            let valid = phone_subscription.receive(&msg, state.accepts(0x4155), state.accepts(0x4158));
+                            tracing::info!(id=?msg.message_id, valid, "BMW TEST 28: telephony subscription");
+                            continue;
+                        }
+                        if already_ready && matches!(msg.message_id,
+                            ControlMessageId::InitiateCall | ControlMessageId::AcceptCall | ControlMessageId::EndCall |
+                            ControlMessageId::SwapCalls | ControlMessageId::MergeCalls | ControlMessageId::HoldStatusUpdate |
+                            ControlMessageId::MuteStatusUpdate | ControlMessageId::SendDTMF) {
+                            // No authorized per-call binding yet. Never execute against an unknown call.
+                            tracing::info!(id=?msg.message_id, params=msg.parameters.len(),
+                                "BMW TEST 28: call control unavailable; no action executed");
+                            continue;
+                        }
                         if already_ready && feed.is_some() && matches!(msg.message_id,
                             ControlMessageId::StartNowPlayingUpdates | ControlMessageId::StopNowPlayingUpdates) {
                             // Inspect only the requested field IDs and lengths, never song text.
@@ -483,20 +493,6 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                             }
                         };
                         for reply in replies {
-                            let fixture = matches!(reply.message_id, ControlMessageId::CallStateUpdate |
-                                ControlMessageId::CommunicationsUpdate);
-                            if fixture {
-                                let id = reply.message_id;
-                                let fields: Vec<_> = reply.parameters.iter()
-                                    .map(|p| (p.id.0, p.data.len())).collect();
-                                match send_control(&iap2, reply).await {
-                                    Ok(()) => tracing::info!(?id, ?fields,
-                                        "BMW TEST 27R: synthetic idle telephony update queued; acceptance unconfirmed"),
-                                    Err(err) => tracing::warn!(?id, ?err,
-                                        "BMW TEST 27R: telephony update send failed"),
-                                }
-                                continue;
-                            }
                             if let Err(err) = send_control(&iap2, reply).await {
                                 tracing::warn!(?err, "BMW TEST 10: control send failed");
                                 return;
@@ -514,6 +510,22 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                 }
             },
             () = iap2.wait_for_link_work() => {},
+            _ = phone_tick.tick(), if telephony.is_some() && !phone_failed => {
+                let snapshot = telephony.as_ref().and_then(|f| f.recent());
+                for message in phone_subscription.updates(snapshot.as_ref()) {
+                    let id = message.message_id;
+                    let fields: Vec<_> = message.parameters.iter().map(|p| (p.id.0, p.data.len())).collect();
+                    match tokio::time::timeout(Duration::from_secs(1), send_control(&iap2, message)).await {
+                        Ok(Ok(())) => tracing::info!(?id, ?fields,
+                            "BMW TEST 28: observed telephony update queued; acceptance unconfirmed"),
+                        _ => {
+                            phone_failed = true;
+                            tracing::warn!("BMW TEST 28: telephony send failed; updates disabled for session");
+                            break;
+                        }
+                    }
+                }
+            }
             _ = metadata_tick.tick(), if feed.is_some() && metadata_gate.is_cancelled() && !metadata_failed => {
                 if let Some(snapshot) = feed.as_ref().and_then(|f| f.recent()) {
                     if let Some(message) = subscription.update(&snapshot) {
@@ -611,7 +623,9 @@ mod tests {
             (StartCommunicationsUpdates, &communications[..], CommunicationsUpdate,
                 &[6u16,7,8,10,12,13,14,15,16,17][..]),
         ] {
-            let replies = state.handle(subscription(request, fields)).unwrap();
+            // Keep TEST27R wire fixture regression, but fixture is not reachable in production.
+            assert!(state.handle(subscription(request, fields)).unwrap().is_empty());
+            let replies: Vec<_> = telephony_test_reply(&subscription(request, fields)).into_iter().collect();
             assert_eq!(replies.len(), 1);
             let bytes = replies[0].to_bytes().unwrap();
             let (_, decoded) = ControlMessage::from_bytes((&bytes,0)).unwrap();
@@ -622,6 +636,7 @@ mod tests {
         let mut malformed = calls;
         malformed[0] = 2; // duplicate, missing ID 0
         assert!(state.handle(subscription(StartCallStateUpdates, &malformed)).unwrap().is_empty());
+        assert!(telephony_test_reply(&subscription(StartCallStateUpdates, &malformed)).is_none());
         assert!(state.handle(subscription(StopCallStateUpdates, &[])).unwrap().is_empty());
         assert!(state.handle(subscription(StopCommunicationsUpdates, &[])).unwrap().is_empty());
     }
