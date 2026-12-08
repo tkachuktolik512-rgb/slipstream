@@ -41,7 +41,8 @@ class SlipstreamService : Service() {
         const val ACTION_DISCONNECT = "io.github.cfraz89.slipstream.DISCONNECT"
         const val WAITING = "Waiting for the head unit"
         const val CHECK = "CHECK CONNECTION"
-        private const val GUARD_COOLDOWN_MS = 30_000L
+        // Only a new bonded ACL link after a long streamed session may rearm automatically.
+        private const val STABLE_SESSION_MS = 60_000L
         private const val BLOCKED_CHANNEL = "blocked"
         private const val BLOCKED_ID = 4
 
@@ -49,7 +50,7 @@ class SlipstreamService : Service() {
         private const val OFFER_WAIT_MS = 20_000L
         private const val OFFER_WAIT_MAX_MS = 60_000L
         /** Once the head unit's link is up, how long it gets to dial iAP before we dial it. */
-        private const val UNIT_DIAL_GRACE_MS = 8_000L
+        private const val UNIT_DIAL_GRACE_MS = 3_000L
         /** How long a session on a channel we dialled is still setting up iAP2, and can give way. */
         private const val DIALLED_SETUP_MS = 6_000L
         private const val MAX_CYCLES = 2
@@ -121,7 +122,7 @@ class SlipstreamService : Service() {
     }
 
     private var guardLatched = false
-    private var retryNotBefore = 0L
+    private var rearmOnFreshLink: BluetoothDevice? = null
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
 
@@ -153,11 +154,19 @@ class SlipstreamService : Service() {
             // A unit dials iAP only on a fresh link, and may carry it on a channel we dial then
             // too: give it a moment to dial first.
             bluetooth.setOnUnitLinked { unit ->
-                // A fresh link is not permission to clear the one-shot guard.
+                // An early/failed session never rearms automatically. A fresh bonded link
+                // after a long streamed session permits a single new native attempt.
                 if (session == null && Native.connectionGuardUsed()) {
-                    latchGuard(unit)
-                    return@setOnUnitLinked
+                    if (rearmOnFreshLink != unit || disconnected == unit ||
+                        !Native.resetConnectionGuard()) {
+                        latchGuard(unit)
+                        return@setOnUnitLinked
+                    }
+                    rearmOnFreshLink = null
+                    guardLatched = false
+                    Log.i(TAG, "BMW TEST 28: fresh link rearmed one native attempt")
                 }
+                if (session != null) return@setOnUnitLinked
                 // A fresh link: give it the full wait before renewing it.
                 gaveUpOn = null
                 disconnected = null
@@ -213,9 +222,8 @@ class SlipstreamService : Service() {
         pendingRelink = null
         if (!guardLatched) {
             guardLatched = true
-            retryNotBefore = now() + GUARD_COOLDOWN_MS
             Log.w(TAG, "BMW CHECK: session ended; auto reconnect paused")
-            status("$CHECK — stopped. Retry once after 30 s", true)
+            status("$CHECK — stopped. Retry once when parked", true)
         }
     }
 
@@ -254,11 +262,6 @@ class SlipstreamService : Service() {
         if (session != null) return
         if (Native.connectionGuardUsed()) {
             if (!guardLatched) latchGuard(gaveUpOn ?: bluetooth.headUnit())
-            val remaining = retryNotBefore - now()
-            if (remaining > 0) {
-                status("$CHECK — wait ${(remaining + 999) / 1000} s, then retry", true)
-                return
-            }
             if (!Native.resetConnectionGuard()) {
                 status("$CHECK — previous session still closing", true)
                 return
@@ -267,6 +270,7 @@ class SlipstreamService : Service() {
             Log.i(TAG, "BMW CHECK: explicit retry requested")
         }
         cyclesLeft = MAX_CYCLES
+        rearmOnFreshLink = null
         val unit = gaveUpOn ?: bluetooth.headUnit()
         gaveUpOn = null
         disconnected = null
@@ -298,7 +302,16 @@ class SlipstreamService : Service() {
             if (!Variant.canPage()) {
                 // Nothing to do until the head unit links: its link coming up is the cue. A unit given
                 // up on is left alone until it relinks or the user retries.
-                if (unit != null && bluetooth.isLinked(unit) && gaveUpOn == null) renewLink(unit)
+                if (unit != null && gaveUpOn == null && disconnected == null) {
+                    if (bluetooth.isLinked(unit)) renewLink(unit)
+                    else if (Profiles.target(this@SlipstreamService, Profiles.selected(this@SlipstreamService).id) != null &&
+                        now() - waitingSince >= offerWait) {
+                        // Only the already configured bonded car; never pair or cycle Bluetooth.
+                        waitingSince = now()
+                        bluetooth.dial(unit)
+                        offerWait = minOf(offerWait * 2, OFFER_WAIT_MAX_MS)
+                    }
+                }
                 return
             }
             if (unit == null) {
@@ -331,14 +344,10 @@ class SlipstreamService : Service() {
         if (now() - waitingSince < offerWait) return
         waitingSince = now()
         if (blocked(unit)) return
-        if (cyclesLeft > 0) status("Renewing the link to ${name(unit)}")
-        if (cyclesLeft > 0 && Variant.cycleBluetooth()) {
-            cyclesLeft--
-            status(WAITING)
-        } else {
-            status("Calling ${name(unit)}")
-            bluetooth.dial(unit)
-        }
+        // Do not cycle the entire adapter during auto connect: it disrupts HFP and
+        // other bonded devices. A direct, serialized RFCOMM dial is the fallback.
+        status("Calling ${name(unit)}")
+        bluetooth.dial(unit)
         offerWait = minOf(offerWait * 2, OFFER_WAIT_MAX_MS)
     }
 
@@ -366,6 +375,7 @@ class SlipstreamService : Service() {
             }
         }
         sessionDialled = dialled
+        rearmOnFreshLink = null
         sessionStarted = now()
         offerWait = OFFER_WAIT_MS
         val unit = socket.remoteDevice
@@ -382,7 +392,11 @@ class SlipstreamService : Service() {
                 return@Session
             }
             if (ended.streamed) cyclesLeft = MAX_CYCLES
-            // The diagnostic guard is intentionally latched after any native attempt.
+            if (ended.streamed && now() - sessionStarted >= STABLE_SESSION_MS && !bluetooth.isLinked(unit)) {
+                rearmOnFreshLink = unit
+                Log.i(TAG, "BMW TEST 28: stable session ended; eligible for one fresh bonded link")
+            }
+            // No immediate CarPlay restart on failure, even when AA is recovering.
             latchGuard(unit)
         }
         session = started
