@@ -36,6 +36,7 @@ class Session(
     )
 
     @Volatile private var handle = 0L
+    private var phoneObservation: PhoneObservation? = null
     private var video: Video? = null
     /** The [SystemBar]'s height in the stream as built; 0 for none. */
     private var bar = 0
@@ -57,6 +58,9 @@ class Session(
             try { ours.close() } catch (ignored: IOException) {}
             throw IOException("Native connection refused; check connection guard")
         }
+        // Independent, optional telephony worker; a failure cannot end CarPlay.
+        try { phoneObservation = PhoneObservation(context, handle) }
+        catch (_: RuntimeException) { Log.w(TAG, "BMW TEST 28: telephony worker unavailable") }
     }
 
     private fun pump(name: String, input: InputStream, out: OutputStream, ours: ParcelFileDescriptor) {
@@ -105,6 +109,8 @@ class Session(
     }
 
     fun stop() {
+        phoneObservation?.close()
+        phoneObservation = null
         Native.stopSession(handle)
     }
 
@@ -229,6 +235,8 @@ class Session(
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
         status("Session ended" + (if (error == null) "" else " ($error)") + "; waiting for the head unit")
         handler.post {
+            phoneObservation?.close()
+            phoneObservation = null
             if (current === this) current = null
             video = null
             stream?.stop()
