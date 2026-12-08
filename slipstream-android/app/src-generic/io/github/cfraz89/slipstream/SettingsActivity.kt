@@ -398,6 +398,15 @@ class SettingsActivity : ComponentActivity() {
         val context = this
         SectionCard(MaterialTheme.colorScheme.surfaceContainer) {
             DeviceRow { revision++ }
+            val phone = PhoneObservation.enabled(context)
+            ListRow(Leading.Glyph(R.drawable.ic_sl_screen), "Experimental BMW phone status",
+                trailing = { RowSwitch(phone) }) {
+                Profiles.prefs(context).edit().putBoolean(PhoneObservation.ENABLED, !phone).apply()
+                if (!phone && checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(arrayOf(Manifest.permission.READ_PHONE_STATE), REQUEST_PERMISSIONS)
+                }
+                revision++
+            }
         }
     }
 
