@@ -3,6 +3,8 @@ package io.github.cfraz89.slipstream
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
+import android.media.AudioDeviceInfo
+import android.media.AudioManager
 import android.os.Handler
 import android.os.HandlerThread
 import android.provider.Settings
@@ -19,7 +21,7 @@ import java.util.concurrent.Executor
  * default dialer replacement, no microphone, and no fabricated per-call IDs.
  * This worker never blocks the AA, Bluetooth or CarPlay session threads.
  */
-class PhoneObservation(context: Context, private val handle: Long) {
+class PhoneObservation(context: Context, private val handle: Long, private val headUnitAddress: String?) {
     companion object {
         const val ENABLED = "bmw_telephony_experiment"
         private const val TAG = "slipstream"
@@ -33,6 +35,7 @@ class PhoneObservation(context: Context, private val handle: Long) {
     private var attemptedSubscription: Int? = null
     private var callbackState: Int? = null
     private var lastDiagnostic = ""
+    private var lastRouteDiagnostic = ""
     private val callback = object : TelephonyCallback(), TelephonyCallback.CallStateListener {
         override fun onCallStateChanged(state: Int) {
             callbackState = state
@@ -120,7 +123,7 @@ class PhoneObservation(context: Context, private val handle: Long) {
             } else null
             val service = if (cellular == true && manager != null) read { manager.serviceState } else null
             val registration = when (service?.state) {
-                ServiceState.STATE_IN_SERVICE -> if (service.roaming) 5 else 4
+                ServiceState.STATE_IN_SERVICE -> if (service?.roaming == true) 5 else 4
                 ServiceState.STATE_POWER_OFF, ServiceState.STATE_OUT_OF_SERVICE -> 1
                 ServiceState.STATE_EMERGENCY_ONLY -> 6
                 else -> null
@@ -129,11 +132,33 @@ class PhoneObservation(context: Context, private val handle: Long) {
                 ?.takeIf { it.isNotBlank() && it.length <= 128 && !it.contains('\u0000') } else null
             Native.updateTelephony(handle, true, flag(idle), strength ?: -1, registration ?: -1,
                 flag(airplane), carrier, flag(cellular))
-            diagnostic("permission=$permission callback=${registered != null} idleKnown=${idle != null} busy=${idle == false} " +
+            val manageCalls = if (telecom != null) read { telecom.hasManageOngoingCallsPermission() } else null
+            observeCommunicationRoute(idle)
+            diagnostic("permission=$permission manageOngoingCalls=$manageCalls callback=${registered != null} idleKnown=${idle != null} busy=${idle == false} " +
                 "signalKnown=${strength != null} registrationKnown=${registration != null} carrierKnown=${carrier != null}")
         } catch (_: RuntimeException) {
             Native.updateTelephony(handle, false, -1, -1, -1, -1, null, -1)
             diagnostic("observation unavailable")
+        }
+    }
+
+    // C: observe, never force a route. A normal paired HFP endpoint is the only
+    // currently plausible bidirectional phone path without privileged PCM access.
+    private fun observeCommunicationRoute(idle: Boolean?) {
+        val audio = app.getSystemService(AudioManager::class.java) ?: return
+        val available = read { audio.availableCommunicationDevices } ?: return
+        val selected = read { audio.communicationDevice }
+        val sco = available.filter { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+        val known = sco.filter { it.address.isNotBlank() }
+        val match = if (headUnitAddress != null && known.isNotEmpty())
+            known.any { it.address.equals(headUnitAddress, ignoreCase = true) } else null
+        val selectedMatch = if (headUnitAddress != null && selected != null && selected.address.isNotBlank())
+            selected.address.equals(headUnitAddress, ignoreCase = true) else null
+        val detail = "busy=${idle == false} mode=${read { audio.mode }} scoAvailable=${sco.isNotEmpty()} " +
+            "bmwScoMatch=$match selectedType=${selected?.type} selectedBmw=$selectedMatch"
+        if (detail != lastRouteDiagnostic) {
+            lastRouteDiagnostic = detail
+            Log.i(TAG, "BMW TEST 28: HFP route observation $detail")
         }
     }
 
