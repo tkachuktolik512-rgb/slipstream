@@ -11,6 +11,7 @@ pub mod usb_schema;
 pub mod uuid;
 
 pub mod now_playing;
+pub mod telephony;
 
 pub mod media_audio;
 pub mod bmw_media_output;
