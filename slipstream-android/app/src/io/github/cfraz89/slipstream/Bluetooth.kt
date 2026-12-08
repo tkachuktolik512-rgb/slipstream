@@ -65,6 +65,9 @@ class Bluetooth(
     private var probeUntil = 0L
     @Volatile private var running = false
     private val dialled = ConcurrentHashMap.newKeySet<BluetoothSocket>()
+    private val dialLock = Any()
+    private var dialPending = false
+    private var pendingDialSocket: BluetoothSocket? = null
     /** Open listening sockets, closed to stop their threads. */
     private val servers = ConcurrentHashMap.newKeySet<BluetoothServerSocket>()
 
@@ -125,6 +128,9 @@ class Bluetooth(
     /** Withdraw the services and stop listening, so a later start can register them again. */
     fun stop() {
         running = false
+        synchronized(dialLock) {
+            pendingDialSocket?.let(::closeQuietly)
+        }
         try {
             context.unregisterReceiver(receiver)
         } catch (ignored: IllegalArgumentException) {
@@ -246,19 +252,40 @@ class Bluetooth(
      * channel is handed on as if the head unit had dialled.
      */
     fun dial(device: BluetoothDevice) {
+        synchronized(dialLock) {
+            if (!running || dialPending) return
+            dialPending = true
+        }
         val thread = Thread({
-            Log.i(TAG, "Dialling ${device.address}'s iAP service")
+            var socket: BluetoothSocket? = null
+            var delivered = false
             try {
+                Log.i(TAG, "BMW TEST 28: dialling bonded head unit iAP service")
                 adapter.cancelDiscovery()
-                val socket = device.createRfcommSocketToServiceRecord(IAP_ACCESSORY)
-                socket.connect()
-                Log.i(TAG, "iAP channel dialled to ${device.address}")
-                dialled.add(socket)
-                onIap(socket)
+                val created = device.createRfcommSocketToServiceRecord(IAP_ACCESSORY)
+                socket = created
+                synchronized(dialLock) {
+                    if (!running) return@Thread
+                    pendingDialSocket = created
+                }
+                created.connect()
+                synchronized(dialLock) {
+                    if (!running) return@Thread
+                    Log.i(TAG, "BMW TEST 28: iAP channel dialled")
+                    dialled.add(created)
+                    onIap(created)
+                    delivered = true
+                }
             } catch (e: IOException) {
-                Log.w(TAG, "Dialling ${device.address} failed: ${e.message}")
+                Log.w(TAG, "BMW TEST 28: iAP dial failed: ${e.javaClass.simpleName}")
             } catch (e: SecurityException) {
-                Log.w(TAG, "Dialling ${device.address} failed: ${e.message}")
+                Log.w(TAG, "BMW TEST 28: iAP dial denied")
+            } finally {
+                if (!delivered) socket?.let(::closeQuietly)
+                synchronized(dialLock) {
+                    pendingDialSocket = null
+                    dialPending = false
+                }
             }
         }, "slipstream-dial")
         thread.isDaemon = true
