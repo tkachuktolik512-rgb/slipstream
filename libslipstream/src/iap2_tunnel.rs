@@ -334,6 +334,18 @@ impl TunnelControl {
             (Phase::Ready, StartNowPlayingUpdates) => {
                 Ok(vec![ControlMessage::now_playing_update()])
             }
+            // TEST 27R only: a conservative, synthetic idle/no-call fixture.
+            // Never enable call controls or manufacture contact/network information.
+            (Phase::Ready, StartCallStateUpdates) if self.accepts(0x4155) => {
+                Ok(telephony_test_reply(&msg).into_iter().collect())
+            }
+            (Phase::Ready, StartCommunicationsUpdates) if self.accepts(0x4158) => {
+                Ok(telephony_test_reply(&msg).into_iter().collect())
+            }
+            (Phase::Ready, StopCallStateUpdates | StopCommunicationsUpdates) => {
+                tracing::info!(?id, "BMW TEST 27R: telephony subscription stopped; no periodic updates");
+                Ok(Vec::new())
+            }
             // No WiFi credential re-request, fabricated authentication success,
             // or guessed replies to unsupported subscriptions.
             _ => {
@@ -354,10 +366,33 @@ fn telephony_subscription_fields(msg: &ControlMessage) -> Option<(u16, Vec<(u16,
     };
     Some((opcode,msg.parameters.iter().map(|p|(p.id.0,p.data.len())).collect()))
 }
+/// TEST 27R: explicitly synthetic idle fixture, for a parked test with no active calls.
+/// A subscription requests fields, not an obligation to invent every optional value.
+fn telephony_test_reply(msg: &ControlMessage) -> Option<ControlMessage> {
+    use ControlMessageId::*;
+    let (expected, reply_id, reply_fields): (&[u16], _, &[u16]) = match msg.message_id {
+        StartCallStateUpdates => (&[0,1,2,3,4,6,7,8,9,10,11], CallStateUpdate, &[2]),
+        StartCommunicationsUpdates => (&[0,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17],
+            CommunicationsUpdate, &[6,7,8,10,12,13,14,15,16,17]),
+        _ => return None,
+    };
+    let (_, fields) = telephony_subscription_fields(msg)?;
+    if fields.len() != expected.len() ||
+        !expected.iter().all(|id| fields.contains(&(*id, 0))) {
+        tracing::warn!(id=?msg.message_id, "BMW TEST 27R: unexpected telephony subscription; no fixture sent");
+        return None;
+    }
+    // CallState: Status=Disconnected. Communications: no supported call controls,
+    // no FaceTime, no active calls. Omit unknown radio, SIM, carrier, mute,
+    // airplane mode and voicemail status; no real phone state integration yet.
+    Some(ControlMessage::new(reply_id, reply_fields.iter()
+        .map(|&id| Parameter::new(ParameterId(id), 0u8)).collect()))
+}
+
 fn log_telephony_diagnostics(msg:&ControlMessage) {
     if let Some((opcode,fields))=telephony_subscription_fields(msg) {
         tracing::info!(message_id=opcode, name=?msg.message_id, parameter_count=fields.len(),
-            "BMW TEST 27: iAP2 telephony subscription RX; no update sent");
+            "BMW TEST 27R: iAP2 telephony subscription RX");
         for (index,(parameter_id,data_length)) in fields.into_iter().enumerate() {
             tracing::info!(message_id=opcode,index,parameter_id,data_length,
                 "BMW TEST 27: iAP2 telephony parameter");
@@ -448,6 +483,20 @@ where S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
                             }
                         };
                         for reply in replies {
+                            let fixture = matches!(reply.message_id, ControlMessageId::CallStateUpdate |
+                                ControlMessageId::CommunicationsUpdate);
+                            if fixture {
+                                let id = reply.message_id;
+                                let fields: Vec<_> = reply.parameters.iter()
+                                    .map(|p| (p.id.0, p.data.len())).collect();
+                                match send_control(&iap2, reply).await {
+                                    Ok(()) => tracing::info!(?id, ?fields,
+                                        "BMW TEST 27R: synthetic idle telephony update queued; acceptance unconfirmed"),
+                                    Err(err) => tracing::warn!(?id, ?err,
+                                        "BMW TEST 27R: telephony update send failed"),
+                                }
+                                continue;
+                            }
                             if let Err(err) = send_control(&iap2, reply).await {
                                 tracing::warn!(?err, "BMW TEST 10: control send failed");
                                 return;
@@ -540,6 +589,41 @@ mod tests {
         let ids=info.parameters.get_param::<Vec<u16>>(ParameterId::MESSAGES_RECEIVED_FROM_DEVICE).unwrap();
         assert!(ids.contains(&0x4155)&&ids.contains(&0x4158));
         assert!(telephony_subscription_fields(&info).is_none());
+    }
+
+    #[test]
+    fn bmw27r_idle_fixture_requires_ready_peer_and_exact_subscription() {
+        use ControlMessageId::*;
+        let key = ec_key();
+        let mut state = TunnelControl::new(TunnelPeer {
+            name: "TEST".into(), certificate: certificate(&key),
+        }).unwrap();
+        let subscription = |id, fields: &[u16]| ControlMessage::new(id, fields.iter()
+            .map(|&id| Parameter::new(ParameterId(id), &[] as &[u8])).collect());
+        let calls = [0,1,2,3,4,6,7,8,9,10,11];
+        let communications = [0,1,2,4,5,6,7,8,9,10,11,12,13,14,15,16,17];
+        assert!(state.handle(subscription(StartCallStateUpdates, &calls)).unwrap().is_empty());
+        state.phase = Phase::Ready;
+        assert!(state.handle(subscription(StartCallStateUpdates, &calls)).unwrap().is_empty());
+        state.accepted = vec![0x4155, 0x4158];
+        for (request, fields, response, expected) in [
+            (StartCallStateUpdates, &calls[..], CallStateUpdate, &[2u16][..]),
+            (StartCommunicationsUpdates, &communications[..], CommunicationsUpdate,
+                &[6u16,7,8,10,12,13,14,15,16,17][..]),
+        ] {
+            let replies = state.handle(subscription(request, fields)).unwrap();
+            assert_eq!(replies.len(), 1);
+            let bytes = replies[0].to_bytes().unwrap();
+            let (_, decoded) = ControlMessage::from_bytes((&bytes,0)).unwrap();
+            assert_eq!(decoded.message_id, response);
+            assert_eq!(decoded.parameters.iter().map(|p| p.id.0).collect::<Vec<_>>(), expected);
+            assert!(decoded.parameters.iter().all(|p| p.data.as_slice() == &[0u8]));
+        }
+        let mut malformed = calls;
+        malformed[0] = 2; // duplicate, missing ID 0
+        assert!(state.handle(subscription(StartCallStateUpdates, &malformed)).unwrap().is_empty());
+        assert!(state.handle(subscription(StopCallStateUpdates, &[])).unwrap().is_empty());
+        assert!(state.handle(subscription(StopCommunicationsUpdates, &[])).unwrap().is_empty());
     }
 
     #[test]
