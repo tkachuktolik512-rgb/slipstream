@@ -84,6 +84,7 @@ pub struct AirPlayConnection {
     pub hevc_expected: bool,
     tunnel_peer: Option<crate::iap2_tunnel::TunnelPeer>,
     now_playing: Option<crate::now_playing::Feed>,
+    telephony: Option<crate::telephony::Feed>,
     media_output: Option<std::sync::Arc<crate::bmw_media_output::Output>>,
 }
 
@@ -94,6 +95,11 @@ impl AirPlayConnection {
     }
     pub fn with_now_playing(mut self, feed: crate::now_playing::Feed) -> Self {
         self.now_playing = Some(feed);
+        self
+    }
+
+    pub fn with_telephony(mut self, feed: crate::telephony::Feed) -> Self {
+        self.telephony = Some(feed);
         self
     }
 
@@ -218,6 +224,7 @@ pub async fn connect_airplay(
         hevc_expected,
         tunnel_peer: None,
         now_playing: None,
+        telephony: None,
         media_output: None,
     })
 }
@@ -369,6 +376,7 @@ pub async fn run_video_stream(
         hevc_expected: _,
         tunnel_peer,
         now_playing,
+        telephony,
         media_output,
     } = conn;
 
@@ -408,6 +416,7 @@ pub async fn run_video_stream(
     let metadata_allowed = CancellationToken::new();
     let metadata_gate = metadata_allowed.clone();
     let now_playing = if legacy_bmw { now_playing } else { None };
+    let telephony = if legacy_bmw { telephony } else { None };
     let tunnel_peer = if legacy_bmw { tunnel_peer } else { None };
     let (mode_state_tx, mode_state_rx) = tokio::sync::watch::channel(initial_modes);
     // Only the specifically advertised BMW stereo format is eligible. No fallbacks.
@@ -417,7 +426,7 @@ pub async fn run_video_stream(
     let command_output = media_output.clone();
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
-            Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx, now_playing, metadata_gate).await,
+            Ok(iap2) => crate::iap2_tunnel::run(iap2, tunnel_peer, tunnel_ready_tx, now_playing, metadata_gate, telephony).await,
             Err(e) => tracing::warn!(?e, "iAP2 tunnel session did not come up"),
         }
     }));
