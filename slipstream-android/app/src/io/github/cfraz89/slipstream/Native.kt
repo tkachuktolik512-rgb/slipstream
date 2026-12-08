@@ -68,6 +68,10 @@ object Native {
         artist: String?, duration: Long, position: Long, appName: String?)
 
     @JvmStatic
+    external fun updateTelephony(handle: Long, enabled: Boolean, idle: Int, signal: Int,
+        registration: Int, airplane: Int, carrier: String?, cellular: Int)
+
+    @JvmStatic
     external fun requestAudioProbe(handle: Long): Boolean
     @JvmStatic
     external fun pushMediaAudio(handle: Long, pcm: ByteArray, offset: Int, size: Int): Boolean
