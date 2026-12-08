@@ -328,6 +328,27 @@ pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_resetConnectionG
 }
 
 
+/// TEST28: only explicitly observed Android state; negative integers mean unknown.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_updateTelephony(
+    mut env: JNIEnv, _class: JClass, handle: jlong, enabled: jboolean,
+    idle: jint, signal: jint, registration: jint, airplane: jint, carrier: JString, cellular: jint,
+) {
+    let Some(ctl) = session(handle) else { return; };
+    if enabled == 0 { ctl.telephony.replace(None); return; }
+    let bool_value = |n: jint| match n { 0 => Some(false), 1 => Some(true), _ => None };
+    let bounded = |n: jint, max: u8| u8::try_from(n).ok().filter(|v| *v <= max);
+    let carrier = string(&mut env, &carrier).filter(|s| !s.is_empty() && s.len() <= 256 && !s.contains('\0'));
+    ctl.telephony.replace(Some(libslipstream::telephony::Snapshot {
+        idle: bool_value(idle),
+        signal: bounded(signal, 5),
+        registration: bounded(registration, 6),
+        airplane: bool_value(airplane),
+        carrier,
+        cellular: bool_value(cellular),
+    }));
+}
+
 /// Metadata only: no audio samples, permissions or transport changes here.
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_io_github_cfraz89_slipstream_Native_updateNowPlaying(
