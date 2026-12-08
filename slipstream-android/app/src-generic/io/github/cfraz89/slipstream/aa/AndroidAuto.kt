@@ -27,6 +27,7 @@ import java.io.IOException
 import java.net.InetSocketAddress
 import java.net.Socket
 import java.util.concurrent.atomic.AtomicReference
+import java.util.concurrent.locks.ReentrantLock
 import android.os.SystemClock
 import kotlin.math.roundToInt
 
@@ -39,8 +40,8 @@ import kotlin.math.roundToInt
 object AndroidAuto {
     private const val PORT = 5277
     private const val CONNECT_TIMEOUT_MS = 800
-    private const val RETRY_MS = 2_000L
-    private const val MAX_RECOVERY_ATTEMPTS = 3
+    private const val RETRY_MIN_MS = 3_000L
+    private const val RETRY_MAX_MS = 5_000L
     private const val STABLE_MS = 30_000L
     /** How often a missing server is logged, in tries. */
     private const val LOG_EVERY = 15
@@ -51,6 +52,31 @@ object AndroidAuto {
     @Volatile private var generation = 0L
     private fun current(generation: Long) = running && this.generation == generation
     private var dialler: Thread? = null
+    // Serialize the entire dial/cleanup lifetime, including rapid mode switches.
+    private val dialGate = ReentrantLock(true)
+    private var connectingSocket: Socket? = null
+
+    @Synchronized
+    private fun trackConnect(gen: Long, socket: Socket): Boolean {
+        if (!current(gen)) return false
+        connectingSocket = socket
+        return true
+    }
+
+    @Synchronized
+    private fun clearConnect(socket: Socket) {
+        if (connectingSocket === socket) connectingSocket = null
+    }
+
+    // Release the dial gate only after the decoder, TLS and PCM cleanup have ended.
+    private fun awaitCleanup(old: AaSession?) {
+        if (old == null) return
+        var interrupted = false
+        while (!old.isFinished) {
+            try { old.awaitEnd() } catch (_: InterruptedException) { interrupted = true }
+        }
+        if (interrupted) Thread.currentThread().interrupt()
+    }
     // If a manual mode switch timed out waiting for cleanup, the next
     // generation must wait before it can touch the shared PCM bridge.
     private var previousSession: AaSession? = null
@@ -121,6 +147,8 @@ object AndroidAuto {
         AaLog.i("TEST25 AA generation=$gen intentional display close or source switch")
         running = false
         generation++
+        connectingSocket?.let { try { it.close() } catch (_: IOException) {} }
+        connectingSocket = null
         dialler?.interrupt()
         dialler = null
         sessionRef.getAndSet(null)?.let { old ->
@@ -141,16 +169,16 @@ object AndroidAuto {
         var connectedBefore = false
         var failures = 0
         var replaceSurface = false
+        dialGate.lock()
         try {
-            prior?.awaitEnd()
+            if (!current(gen)) return
+            awaitCleanup(prior)
             while (current(gen)) {
-                if (connectedBefore && failures >= MAX_RECOVERY_ATTEMPTS) {
-                    AaLog.w("TEST23 AA recovery exhausted; CarPlay retained; reopen AA or restart its head unit server")
-                    return
-                }
                 val socket = Socket()
                 val attemptAt = SystemClock.elapsedRealtime()
+                var started: AaSession? = null
                 try {
+                    if (!trackConnect(gen, socket)) return
                     socket.connect(InetSocketAddress("127.0.0.1", PORT), CONNECT_TIMEOUT_MS)
                     if (!current(gen)) return
                     AaLog.i("Connected to Android Auto's head unit server; TEST23 generation=$gen recovery=$failures")
@@ -166,17 +194,19 @@ object AndroidAuto {
                         noticeShown = false
                         replaceSurface = false
                     }
-                    val started = start(context, socket, g, target, gen, owner) ?: return
-                    started.awaitEnd()
+                    val activeSession = start(context, socket, g, target, gen, owner) ?: return
+                    started = activeSession
+                    clearConnect(socket)
+                    activeSession.awaitEnd()
                     if (!current(gen)) return
-                    val stable = started.videoReadySinceMs != 0L &&
-                        SystemClock.elapsedRealtime() - started.videoReadySinceMs >= STABLE_MS
-                    failures = if (stable) 0 else failures + 1
+                    val stable = activeSession.videoReadySinceMs != 0L &&
+                        SystemClock.elapsedRealtime() - activeSession.videoReadySinceMs >= STABLE_MS
+                    failures = if (stable) 0 else (failures + 1).coerceAtMost(3)
                     replaceSurface = true
                     AaLog.i("TEST23 AA cleanup complete; stable=$stable; consecutive failures=$failures")
                 } catch (e: IOException) {
                     found(context, false)
-                    if (connectedBefore) failures++
+                    if (connectedBefore) failures = (failures + 1).coerceAtMost(3)
                     else if (!noticeShown && current(gen)) noticeShown = showNotice(target)
                     if (tries++ % LOG_EVERY == 0 || connectedBefore)
                         AaLog.w("TEST23 AA server/transport unavailable: ${e.javaClass.simpleName}")
@@ -184,18 +214,22 @@ object AndroidAuto {
                     throw e
                 } catch (e: Exception) {
                     AaLog.e("Couldn't start a session", e)
-                    failures++
+                    failures = (failures + 1).coerceAtMost(3)
                     replaceSurface = true
                 } finally {
                     try { socket.close() } catch (ignored: IOException) {}
+                    clearConnect(socket)
+                    awaitCleanup(started)
                 }
                 if (!current(gen)) return
-                val retryDelay = RETRY_MS * (1L shl failures.coerceIn(0, 2))
+                val retryDelay = (RETRY_MIN_MS + failures * 1_000L).coerceAtMost(RETRY_MAX_MS)
                 AaLog.i("TEST27 AA retry delay generation=$gen failures=$failures delayMs=$retryDelay")
                 Thread.sleep(retryDelay)
             }
         } catch (ignored: InterruptedException) {
             Thread.currentThread().interrupt()
+        } finally {
+            dialGate.unlock()
         }
     }
 
