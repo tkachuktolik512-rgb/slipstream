@@ -40,8 +40,6 @@ import kotlin.math.roundToInt
 object AndroidAuto {
     private const val PORT = 5277
     private const val CONNECT_TIMEOUT_MS = 800
-    private const val RETRY_MIN_MS = 3_000L
-    private const val RETRY_MAX_MS = 5_000L
     private const val STABLE_MS = 30_000L
     /** How often a missing server is logged, in tries. */
     private const val LOG_EVERY = 15
@@ -201,12 +199,12 @@ object AndroidAuto {
                     if (!current(gen)) return
                     val stable = activeSession.videoReadySinceMs != 0L &&
                         SystemClock.elapsedRealtime() - activeSession.videoReadySinceMs >= STABLE_MS
-                    failures = if (stable) 0 else (failures + 1).coerceAtMost(3)
+                    failures = if (stable) 0 else AaRecoveryPolicy.nextFailure(failures)
                     replaceSurface = true
                     AaLog.i("TEST23 AA cleanup complete; stable=$stable; consecutive failures=$failures")
                 } catch (e: IOException) {
                     found(context, false)
-                    if (connectedBefore) failures = (failures + 1).coerceAtMost(3)
+                    if (connectedBefore) failures = AaRecoveryPolicy.nextFailure(failures)
                     else if (!noticeShown && current(gen)) noticeShown = showNotice(target)
                     if (tries++ % LOG_EVERY == 0 || connectedBefore)
                         AaLog.w("TEST23 AA server/transport unavailable: ${e.javaClass.simpleName}")
@@ -214,7 +212,7 @@ object AndroidAuto {
                     throw e
                 } catch (e: Exception) {
                     AaLog.e("Couldn't start a session", e)
-                    failures = (failures + 1).coerceAtMost(3)
+                    failures = AaRecoveryPolicy.nextFailure(failures)
                     replaceSurface = true
                 } finally {
                     try { socket.close() } catch (ignored: IOException) {}
@@ -222,7 +220,7 @@ object AndroidAuto {
                     awaitCleanup(started)
                 }
                 if (!current(gen)) return
-                val retryDelay = (RETRY_MIN_MS + failures * 1_000L).coerceAtMost(RETRY_MAX_MS)
+                val retryDelay = AaRecoveryPolicy.delayMs(failures)
                 AaLog.i("TEST27 AA retry delay generation=$gen failures=$failures delayMs=$retryDelay")
                 Thread.sleep(retryDelay)
             }
