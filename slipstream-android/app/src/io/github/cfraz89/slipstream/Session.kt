@@ -59,7 +59,7 @@ class Session(
             throw IOException("Native connection refused; check connection guard")
         }
         // Independent, optional telephony worker; a failure cannot end CarPlay.
-        try { phoneObservation = PhoneObservation(context, handle) }
+        try { phoneObservation = PhoneObservation(context, handle, socket.remoteDevice.address) }
         catch (_: RuntimeException) { Log.w(TAG, "BMW TEST 28: telephony worker unavailable") }
     }
 
