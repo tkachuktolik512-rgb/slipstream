@@ -30,3 +30,5 @@ mod bmw_startup_policy;
 
 #[cfg(test)]
 mod bmw_rtcp_lab;
+
+mod bmw_watchdog;
