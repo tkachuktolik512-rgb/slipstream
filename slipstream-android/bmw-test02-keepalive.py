@@ -294,6 +294,11 @@ pub fn bmw_decode_control(data: &[u8]) -> Option<BmwControlPacket> {
             Some(BmwControlPacket::AirplayRetransmit {
                 first: u16be(data,8)?, count: u16be(data,10)?,
             }),
+        // TEST29: observed BMW header 80d50003, length 16. The AirPlay
+        // PT=85 family is a resend request, but this layout is NOT verified.
+        // Classify as unknown, not a decoded request, and never retransmit.
+        0xd5 if data.len() == 16 && data[0] == 0x80 && u16be(data,2)? == 3 =>
+            Some(BmwControlPacket::Unknown { packet_type:0xd5, bytes:16 }),
         0xd6 if data.len() >= 16 =>
             Some(BmwControlPacket::AirplayRetransmitReply { bytes: data.len() }),
         200 | 201 => {
@@ -372,7 +377,12 @@ impl UdpSession for RtcpSession {
         match parsed {
             Some(BmwControlPacket::Unknown { packet_type, bytes }) => {
                 if self.last_unknown.is_none_or(|t|now.duration_since(t)>=std::time::Duration::from_secs(2)){
-                    info!("BMW TEST 26: unknown audio control {peer} type={packet_type} bytes={bytes} header_hex={}",bmw_control_header_hex(data));
+                    if packet_type==0xd5 && bytes==16 && data.starts_with(&[0x80,0xd5,0,3]) {
+                        info!("BMW TEST 29: AirPlay resend-family candidate; unverified layout; stream={:?} bytes={bytes} header_hex={} control_tx=0",
+                            self.stream.map(|s|s as u8),bmw_control_header_hex(data));
+                    } else {
+                        info!("BMW TEST 26: unknown audio control {peer} type={packet_type} bytes={bytes} header_hex={}",bmw_control_header_hex(data));
+                    }
                     self.last_unknown=Some(now);
                 }
             }
