@@ -44,6 +44,22 @@ pub(crate) fn foreground_url(url: Option<&str>) -> bool {
     matches!(url,None|Some("")|Some("nowplaying:"))
 }
 
+/// Never log URL bodies, query, fragments, userinfo, digits or arbitrary scheme
+/// names containing punctuation. Only a short alphabetic ASCII token can be
+/// exposed; known schemes may be identified for a nonempty URL without logging
+/// any content following the colon.
+pub(crate) fn diagnostic_url(url: Option<&str>) -> (Option<&str>,Option<&str>) {
+    let Some(value)=url else{return (None,None)};
+    let Some((scheme,body))=value.split_once(':') else{return (None,None)};
+    let safe=scheme.len()>=2 && scheme.len()<=16 &&
+        scheme.bytes().all(|b|b.is_ascii_lowercase());
+    if !safe{return (None,None);}
+    if body.is_empty(){return (Some(scheme),Some(value));}
+    let known=matches!(scheme,"nowplaying"|"nowmusic"|"mobilephone"|"carplay"|"maps"|"http"|"https"|"tel");
+    (known.then_some(scheme),None)
+}
+
+
 // Preserve the library's rejection of Borrow by the existing owner.
 // A rejected own-screen Borrow can still signal a native overlay attempt;
 // block foreground requests until an explicit Unborrow/Untake is accepted.
@@ -322,6 +338,22 @@ mod tests {
         assert!(initial_media_candidate(&m).is_none());
         assert!(!change(&mut m,&request(vec![Resource::unborrow(ResourceID::MainAudio)],vec![])).is_error());
         assert!(initial_media_candidate(&m).is_some());
+    }
+    #[test]
+    fn bmw29_request_ui_diagnostics_never_expose_payload_or_execute_phone_url() {
+        for u in ["mobilephone:","nowplaying:","unknownscheme:"] {
+            let (scheme,exact)=diagnostic_url(Some(u));
+            assert_eq!(scheme,u.strip_suffix(':')); assert_eq!(exact,Some(u));
+        }
+        for u in ["tel:+420123456789","https://example.invalid/path?secret=1","mobilephone:?private=1"] {
+            let (_,exact)=diagnostic_url(Some(u));assert!(exact.is_none());
+            assert!(!foreground_url(Some(u)));
+        }
+        for u in ["1234:","user123:","some.private:","veryveryverylongscheme:","untrusted:secret","no-colon"] {
+            assert_eq!(diagnostic_url(Some(u)),(None,None));
+        }
+        assert!(!foreground_url(Some("mobilephone:")));
+        assert!(foreground_url(Some("nowplaying:")));
     }
     #[test]
     fn invalid_change_preserves_state() {
