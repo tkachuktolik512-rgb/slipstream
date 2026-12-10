@@ -32,7 +32,7 @@ object ShizukuDisplay {
         .daemon(false)
         .processNameSuffix("display")
         .debuggable(false)
-        .version(46)
+        .version(47)
 
     @Volatile private var service: IDisplayService? = null
     private var bound = CountDownLatch(1)
@@ -225,6 +225,8 @@ object ShizukuDisplay {
             null
         }
     }
+
+    fun audioDiagnostics(): String? = withService<String?>(null) { it.audioDiagnostics() }
 
     /** Part [part] of the phone's system log; null if none, or without Shizuku. */
     fun systemLog(part: Int): ParcelFileDescriptor? = withService(null) { it.systemLog(part) }
