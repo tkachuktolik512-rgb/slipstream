@@ -11,9 +11,10 @@ pub(crate) fn screen_allowed(state: &AirPlayModeState) -> bool {
 /// Initial projection must respect a native overlay already present at connection.
 pub(crate) fn initial_screen_candidate(current: &ResourceController) -> Option<ResourceController> {
     if current.screen.entity() == EntityEnum::Controller { return Some(*current); }
-    // Initial connect is not an explicit driver foreground request. Never take
-    // a borrowed screen or permanent native ownership automatically.
-    if !current.screen.is_unclaimed() { return None; }
+    // TEST29R: normal NBT Evo startup reports AccessoryHas + UserInitiated.
+    // Restore the proven TEST28 negotiation, but use the existing request_ui
+    // constraint checks: never take a borrowed screen, Never, native speech
+    // or an active call. A native Take with Never remains authoritative.
     request_ui(current)
 }
 
@@ -26,9 +27,9 @@ pub(crate) fn initial_media_candidate(current: &ResourceController) -> Option<Re
     let mut next = *current;
     if next.main_audio.entity() == EntityEnum::Controller { return Some(next); }
     if next.main_audio.is_borrowed() ||
-        !next.main_audio.can_take(ResourceTransferPriority::NiceToHave) { return None; }
+        !next.main_audio.can_take(ResourceTransferPriority::UserInitiated) { return None; }
     if !next.main_audio.take_by_controller(&Resource::take(ResourceID::MainAudio,
-        ResourceTransferPriority::NiceToHave, ResourceConstraint::Anytime, ResourceConstraint::Anytime)) { return None; }
+        ResourceTransferPriority::UserInitiated, ResourceConstraint::Anytime, ResourceConstraint::Anytime)) { return None; }
     Some(next)
 }
 
@@ -310,6 +311,29 @@ mod tests {
         let mut call=controller();
         assert!(!change(&mut call,&request(vec![],vec![AppState::new(AppStateEnum::PhoneCall,true)])).is_error());
         assert!(request_ui(&call).is_none());
+    }
+    #[test]
+    fn bmw29r_observed_normal_startup_accessory_has_user_initiated() {
+        // TEST29 15:52:12.082, 15:56:17.922, 16:01:37.503:
+        // initial screen and main audio AccessoryHas, UserInitiated / Anytime.
+        let mut m=controller();
+        let take=|id|Resource::take(id,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::UserInitiated,ResourceConstraint::Anytime);
+        assert!(!change(&mut m,&request(vec![take(ResourceID::MainScreen),
+            take(ResourceID::MainAudio)],vec![])).is_error());
+        assert_eq!(m.screen.entity(),EntityEnum::Accessory);
+        assert!(!m.screen.is_unclaimed());
+        assert!(m.screen.can_take(ResourceTransferPriority::UserInitiated));
+        let next=initial_screen_candidate(&m).expect("normal BMW startup must request permitted MainScreen");
+        assert!(screen_allowed(&next.serialize_to_state()));
+        assert_eq!(next.main_audio,m.main_audio);
+        let audio=initial_media_candidate(&next).expect("restore permitted TEST28 MainAudio priority");
+        assert!(media_allowed(&audio.serialize_to_state()));
+        // Preserve protected native overlays; no force take.
+        let never=Resource::take(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::Never,ResourceConstraint::Never);
+        assert!(!change(&mut m,&request(vec![never],vec![])).is_error());
+        assert!(initial_screen_candidate(&m).is_none());
     }
     #[test]
     fn bmw29_camera_already_active_at_connection_audio_returns_independently() {
