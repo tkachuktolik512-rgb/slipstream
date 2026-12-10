@@ -394,7 +394,10 @@ pub async fn run_video_stream(
     // unit does not consider us the screen owner, and tears the session down once video arrives.
     let mut modes = ResourceController::from_change_modes(&tx.info_cached().modes);
     let screen_before = modes.screen;
-    if modes.screen.entity() != EntityEnum::Controller {
+    if legacy_bmw {
+        if let Some(next)=crate::bmw_resource_policy::initial_screen_candidate(&modes) { modes=next; }
+        tracing::info!(?screen_before, after=?modes.screen, "BMW TEST 29: initial native screen ownership respected");
+    } else if modes.screen.entity() != EntityEnum::Controller {
         let granted = modes.screen.take_by_controller(&Resource::take(
             ResourceID::MainScreen,
             ResourceTransferPriority::UserInitiated,
@@ -423,6 +426,9 @@ pub async fn run_video_stream(
     let media_output = media_output.filter(|_| legacy_bmw &&
         crate::bmw_audio_policy::legacy_media_supported(&tx.info_cached().audio_formats));
     let _media_session_stop = media_output.as_ref().map(|o| o.stop.clone().drop_guard());
+    if let Some(output)=&media_output {
+        output.bridge.set_resource_muted(!crate::bmw_resource_policy::media_allowed(&initial_modes));
+    }
     let command_output = media_output.clone();
     let _tunnel_guard = abort_on_drop(tokio::spawn(async move {
         match crate::iap2_tunnel::start_session(tunnel_stream, tunnel_used).await {
@@ -867,18 +873,7 @@ fn bmw17b_modes_valid(m: &ResourceController) -> bool {
         && m.turn_by_turn == EntityEnum::None
 }
 fn bmw17b_resource_candidate(current: &ResourceController) -> Option<ResourceController> {
-    if current.screen.entity() != EntityEnum::Controller || current.phone_call != EntityEnum::None
-        || current.speech.entity != EntityEnum::None || current.turn_by_turn != EntityEnum::None {
-        return None;
-    }
-    let mut next = *current;
-    if next.main_audio.entity() != EntityEnum::Controller &&
-        (!next.main_audio.can_take(ResourceTransferPriority::UserInitiated) ||
-         !next.main_audio.take_by_controller(&Resource::take(ResourceID::MainAudio,
-             ResourceTransferPriority::UserInitiated, ResourceConstraint::Anytime, ResourceConstraint::Anytime))) {
-        return None;
-    }
-    Some(next)
+    crate::bmw_resource_policy::initial_media_candidate(current)
 }
 
 /// Answer the CarPlay control commands the accessory sends over the AirPlay event channel. With no
@@ -951,14 +946,20 @@ async fn handle_accessory_commands(
                 match response {
                     Ok(resp) if resp.status == HttpStatus::Ok => {
                         tracing::info!(cseq=?resp.cseq, "BMW TEST 17B: modesChanged RTSP OK");
-                        if output.fresh() && bmw17b_modes_valid(&candidate) && !output.stop.is_cancelled() {
+                        if bmw17b_modes_valid(&candidate) && !output.stop.is_cancelled() {
                             modes=candidate;
                             output.bridge.set_resource_muted(!crate::bmw_resource_policy::media_allowed(&modes.serialize_to_state()));
                             mode_state_tx.send_replace(modes.serialize_to_state());
-                            output.granted.cancel();
-                        }
-                        else {
-                            tracing::warn!("BMW TEST 24: initial media grant stale; abandon media activation only");
+                            if output.fresh() {
+                                output.granted.cancel();
+                            } else {
+                                // Ownership confirmed but PCM/video went stale before SETUP.
+                                // Do not open 102 until fresh input returns.
+                                output.release_unsubmitted_request();
+                                claimed=false;
+                                tracing::info!("BMW TEST 29: media grant confirmed; waiting for fresh PCM/video");
+                            }
+                        } else {
                             output.stop.cancel();
                         }
                     }
@@ -980,7 +981,7 @@ async fn handle_accessory_commands(
                 }
                 // Do not claim or consume the one attempt while the receiver's
                 // current resource constraints prevent media ownership.
-                if !claimed && pending_ui.is_none() {
+                if !claimed && pending_ui.is_none() && !native_overlay.blocks_ui() {
                     let Some(next) = bmw17b_resource_candidate(&modes) else { continue; };
                     if !output.take_auto_request() { continue; }
                     tracing::info!("BMW TEST 22: automatic media request accepted locally");
@@ -1022,17 +1023,27 @@ async fn handle_accessory_commands(
                 }
                 tracing::info!(?before, ?change, ?after, ?resp, "BMW TEST 10: ChangeModes transaction");
                 if !resp.is_error() && pending.is_some() {
-                    // A receiver transaction supersedes the pending local
-                    // claim. Fail this uncertain one-shot media attempt only.
+                    // An accepted receiver transaction supersedes the pending local
+                    // claim before the SETUP worker has been released.
                     pending.take();
-                    if let Some(output)=&media_output{output.stop.cancel();}
+                    if let Some(output)=&media_output{output.release_unsubmitted_request();}
+                    claimed=false;
                     tracing::warn!("BMW TEST 25: ChangeModes supersedes pending initial media grant");
+                    tracing::info!("BMW TEST 29: pre-SETUP media activation rearmed after authoritative resource change");
                 }
                 if let Some(output) = &media_output {
                     // Only valid transactions affect ownership. Flush old PCM
                     // when native speech/calls or a native audio owner intervenes.
-                    output.bridge.set_resource_muted(!crate::bmw_resource_policy::media_allowed(&after));
-                    if claimed && !output.started.load(std::sync::atomic::Ordering::Acquire)
+                    let was_allowed=crate::bmw_resource_policy::media_allowed(&before);
+                    let allowed=crate::bmw_resource_policy::media_allowed(&after);
+                    output.bridge.set_resource_muted(!allowed);
+                    if was_allowed!=allowed {
+                        output.flush();
+                        tracing::info!(allowed,"BMW TEST 29: MainAudio resource transition; stale PCM cleared");
+                    }
+                    // If the single SETUP has already been released, keep the old
+                    // conservative stop on a conflicting pre-start resource change.
+                    if output.granted.is_cancelled() && !output.started.load(std::sync::atomic::Ordering::Acquire)
                         && !bmw17b_modes_valid(&modes) {
                         output.stop.cancel();
                     }
