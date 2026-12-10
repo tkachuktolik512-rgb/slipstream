@@ -50,8 +50,8 @@ android {
         applicationId = "io.github.cfraz89.slipstream"
         minSdk = 33
         targetSdk = 36
-        versionCode = 36
-        versionName = "0.6.1-bmw-test29"
+        versionCode = 37
+        versionName = "0.6.1-bmw-test29r"
         ndk.abiFilters += "arm64-v8a"
     }
     buildFeatures {
