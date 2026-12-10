@@ -376,6 +376,7 @@ class AaSession(
                     ),
                 )
                 AaLog.i("TEST23 AA focus response=$state sent=$sent playerState=${playerState()}")
+                io.github.cfraz89.slipstream.AudioRoutingDiagnostics.request(context)
             }
         }
     }
@@ -432,6 +433,7 @@ class AaSession(
                     fragmentDiscard = false
                     audio?.flushMediaAudio()
                     mediaSummary("stop")
+                    io.github.cfraz89.slipstream.AudioRoutingDiagnostics.request(context)
                 }
             }
             Media.MsgType.MEDIA_MESSAGE_VIDEO_FOCUS_REQUEST_VALUE -> {
