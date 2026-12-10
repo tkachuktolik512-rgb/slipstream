@@ -44,6 +44,13 @@ impl Output {
         }
         false
     }
+    // A receiver transaction superseded an ownership request before any
+    // audio SETUP was issued. Only this pre-grant case may re-arm.
+    pub(crate) fn release_unsubmitted_request(&self) {
+        if self.granted.is_cancelled() || self.started.load(Ordering::Acquire) || self.stop.is_cancelled() {return;}
+        if let Ok(mut r)=self.ready.lock(){r.consumed=false;r.requested=false;r.pcm=None;}
+        self.bridge.flush();
+    }
     // Before the gate opens, require fresh PCM as in TEST21. Afterward,
     // a paused source is not a network failure: the bridge emits silence.
     // The video freshness and ownership guards still apply.
@@ -253,6 +260,17 @@ mod tests{
         assert!(!o.healthy());
         o.stop.cancel();
         assert!(!o.take_auto_request());
+    }
+    #[test]
+    fn bmw29_superseded_pre_setup_grant_needs_new_pcm_and_never_reopens() {
+        let o=Output::default();
+        o.video_ready();o.observe_pcm(&[0;4]);
+        assert!(o.take_auto_request());
+        o.release_unsubmitted_request();
+        assert!(!o.take_auto_request());
+        o.observe_pcm(&[0;4]);assert!(o.take_auto_request());
+        o.granted.cancel();o.release_unsubmitted_request();
+        o.observe_pcm(&[0;4]);assert!(!o.take_auto_request());
     }
     #[test]
     fn bmw25_video_freshness_recovers_without_second_media_request(){
