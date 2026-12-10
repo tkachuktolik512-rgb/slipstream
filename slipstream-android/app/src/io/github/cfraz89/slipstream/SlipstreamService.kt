@@ -123,6 +123,10 @@ class SlipstreamService : Service() {
 
     private var guardLatched = false
     private var rearmOnFreshLink: BluetoothDevice? = null
+    private var wifiRecoveryUnit: BluetoothDevice? = null
+    private var wifiRecoveryFailures = 0
+    private var wifiRetryAt = 0L
+    @Volatile private var destroying = false
     private lateinit var stopAction: Notification.Action
     private lateinit var retryAction: Notification.Action
 
@@ -156,6 +160,11 @@ class SlipstreamService : Service() {
             bluetooth.setOnUnitLinked { unit ->
                 // An early/failed session never rearms automatically. A fresh bonded link
                 // after a long streamed session permits a single new native attempt.
+                if (destroying || disconnected == unit) return@setOnUnitLinked
+                if (session == null && wifiRecoveryUnit == unit) {
+                    scheduleWifiRecovery(unit)
+                    return@setOnUnitLinked
+                }
                 if (session == null && Native.connectionGuardUsed()) {
                     if (rearmOnFreshLink != unit || disconnected == unit ||
                         !Native.resetConnectionGuard()) {
@@ -174,7 +183,7 @@ class SlipstreamService : Service() {
                 offerWait = OFFER_WAIT_MS
                 if (session == null) status("${name(unit)} connected")
                 handler.postDelayed({
-                    if (session == null && !blocked(unit)) {
+                    if (!destroying && session == null && disconnected != unit && wifiRecoveryUnit == null && !blocked(unit)) {
                         status("Calling ${name(unit)}")
                         bluetooth.dial(unit)
                     }
@@ -259,7 +268,8 @@ class SlipstreamService : Service() {
 
     /** A fresh start with the head unit given up on: its link renewed. */
     private fun retry() {
-        if (session != null) return
+        if (session != null || destroying) return
+        cancelWifiRecovery()
         if (Native.connectionGuardUsed()) {
             if (!guardLatched) latchGuard(gaveUpOn ?: bluetooth.headUnit())
             if (!Native.resetConnectionGuard()) {
@@ -295,6 +305,11 @@ class SlipstreamService : Service() {
             }
             lastAudioObservation = ""
             val unit = bluetooth.headUnit()
+            if (wifiRecoveryUnit != null) {
+                val recovering = wifiRecoveryUnit ?: return
+                if (bluetooth.isLinked(recovering) && pendingRelink == null) scheduleWifiRecovery(recovering)
+                return
+            }
             if (Native.connectionGuardUsed()) {
                 latchGuard(unit)
                 return
@@ -353,6 +368,10 @@ class SlipstreamService : Service() {
 
     private fun accept(socket: BluetoothSocket) {
         val dialled = bluetooth.wasDialled(socket)
+        if (destroying || (wifiRecoveryUnit != null && (socket.remoteDevice != wifiRecoveryUnit || Native.connectionGuardUsed()))) {
+            Bluetooth.closeQuietly(socket)
+            return
+        }
         if (session == null && socket.remoteDevice == disconnected) {
             Log.i(TAG, "Disconnected by hand; refusing ${socket.remoteDevice}")
             Bluetooth.closeQuietly(socket)
@@ -374,6 +393,9 @@ class SlipstreamService : Service() {
                 return
             }
         }
+        pendingRelink?.let(handler::removeCallbacks)
+        pendingRelink = null
+        wifiRecoveryUnit = null
         sessionDialled = dialled
         rearmOnFreshLink = null
         sessionStarted = now()
@@ -381,7 +403,7 @@ class SlipstreamService : Service() {
         val unit = socket.remoteDevice
         status("Connecting to ${name(unit)}")
         val started = Session(this, handler, socket, wifi, { status(it) }) { ended ->
-            if (session !== ended) return@Session
+            if (destroying || session !== ended) return@Session
             session = null
             waitingSince = now()
             if (disconnecting) {
@@ -391,6 +413,14 @@ class SlipstreamService : Service() {
                 latchGuard(unit)
                 return@Session
             }
+            if (ended.wifiTimedOut && !ended.streamed) {
+                wifiRecoveryFailures = (wifiRecoveryFailures + 1).coerceAtMost(3)
+                wifiRecoveryUnit = unit
+                wifiRetryAt = now() + (3000L + (wifiRecoveryFailures - 1) * 1000L).coerceAtMost(5000L)
+                scheduleWifiRecovery(unit)
+                return@Session
+            }
+            wifiRecoveryFailures = 0
             if (ended.streamed) cyclesLeft = MAX_CYCLES
             if (ended.streamed && now() - sessionStarted >= STABLE_SESSION_MS && !bluetooth.isLinked(unit)) {
                 rearmOnFreshLink = unit
@@ -412,9 +442,57 @@ class SlipstreamService : Service() {
     }
 
     private fun disconnect() {
+        val recovering = wifiRecoveryUnit
+        cancelWifiRecovery()
+        if (recovering != null) {
+            disconnected = recovering
+            latchGuard(recovering)
+        }
         val current = session ?: return
         disconnecting = true
         current.stop()
+    }
+
+    private fun cancelWifiRecovery() {
+        pendingRelink?.let(handler::removeCallbacks)
+        pendingRelink = null
+        wifiRecoveryUnit = null
+        wifiRecoveryFailures = 0
+        wifiRetryAt = 0
+    }
+
+    /** Only the explicitly classified pre-stream Wi-Fi timeout is automatically rearmed.
+     * Other native failures keep the existing manual safety guard. */
+    private fun scheduleWifiRecovery(unit: BluetoothDevice) {
+        if (destroying || disconnected == unit || session != null || wifiRecoveryUnit != unit || pendingRelink != null) return
+        if (!bluetooth.isLinked(unit)) {
+            status("Waiting for BMW Bluetooth before Wi-Fi retry", true)
+            return
+        }
+        val delay = (wifiRetryAt - now()).coerceAtLeast(0L)
+        status("Recovering BMW Wi-Fi connection", true)
+        val task = Runnable {
+            pendingRelink = null
+            if (destroying || session != null || disconnected == unit || wifiRecoveryUnit != unit || !bluetooth.isLinked(unit)) return@Runnable
+            if (Variant.blocker(this) != null) {
+                cancelWifiRecovery()
+                latchGuard(unit)
+                return@Runnable
+            }
+            if (!Native.resetConnectionGuard()) {
+                wifiRetryAt = now() + 3000L
+                scheduleWifiRecovery(unit)
+                return@Runnable
+            }
+            guardLatched = false
+            gaveUpOn = null
+            Log.i(TAG, "BMW TEST 29: Wi-Fi timeout recovery; cleaned session rearmed")
+            bluetooth.dial(unit)
+            // If RFCOMM fails before handing off a session, try again while linked.
+            wifiRetryAt = now() + 5000L
+        }
+        pendingRelink = task
+        handler.postDelayed(task, delay)
     }
 
     /** [Bluetooth.relink], held back so sessions that fail fast can't cycle the link nonstop. */
@@ -457,6 +535,7 @@ class SlipstreamService : Service() {
     }
 
     override fun onDestroy() {
+        destroying = true
         handler.removeCallbacks(watch)
         pendingRelink?.let(handler::removeCallbacks)
         handler.post {
