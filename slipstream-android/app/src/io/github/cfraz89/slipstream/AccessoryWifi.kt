@@ -38,6 +38,7 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     companion object {
         private const val TAG = "slipstream"
         private const val JOIN_TIMEOUT_MS = 30000
+        const val JOIN_TIMEOUT_REASON = "the accessory's WiFi did not come up"
         /** What Android hands apps in place of a MAC address they may not see. */
         private const val HIDDEN_MAC = "02:00:00:00:00:00"
 
@@ -86,7 +87,8 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private var multicast: WifiManager.MulticastLock? = null
     private var callback: ConnectivityManager.NetworkCallback? = null
-    private var pending: Result? = null
+    @Volatile private var pending: Result? = null
+    private var expectedSsid: String? = null
     /** The head unit's AP while the phone's WiFi is switched over to it, for leave() to undo. */
     private var primarySsid: String? = null
 
@@ -94,14 +96,24 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     fun join(ssid: String, passphrase: String?, bssid: String?, result: Result) {
         leave()
         pending = result
+        expectedSsid = ssid
         @Suppress("DEPRECATION")
         if (!wifi.isWifiEnabled) wifi.isWifiEnabled = true
         // The phone's WiFi switched over where the variant can, else a local-only second network.
         SHELL.execute {
-            val primary = Variant.joinPrimary(ssid, passphrase)
+            if (pending !== result) return@execute
+            val primary = try { Variant.joinPrimary(ssid, passphrase) }
+                catch (_: RuntimeException) { false }
+            // Cleanup a cancelled join on the same serialized worker, before
+            // any subsequent join or cleanup barrier can run.
+            if (pending !== result) {
+                if (primary) Variant.leavePrimary(ssid)
+                return@execute
+            }
             handler.post {
                 if (pending !== result) {
-                    if (primary) SHELL.execute { Variant.leavePrimary(ssid) }
+                    // leave() queues the primary cleanup before its barrier.
+                    return@post
                 } else if (primary) {
                     primarySsid = ssid
                     Log.i(TAG, "Switched the phone's WiFi over to $ssid")
@@ -152,30 +164,43 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     private fun request(request: NetworkRequest) {
         val cb = object : ConnectivityManager.NetworkCallback(FLAG_INCLUDE_LOCATION_INFO) {
             override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
-                check(network, caps, connectivity.getLinkProperties(network))
+                if (callback === this) check(network, caps, connectivity.getLinkProperties(network))
             }
 
             override fun onLinkPropertiesChanged(network: Network, link: LinkProperties) {
-                check(network, connectivity.getNetworkCapabilities(network), link)
+                if (callback === this) check(network, connectivity.getNetworkCapabilities(network), link)
             }
 
             override fun onUnavailable() {
-                answer(null, "the accessory's WiFi did not come up")
+                if (callback === this) {
+                    callback = null // Android automatically releases an unavailable request.
+                    answer(null, JOIN_TIMEOUT_REASON)
+                }
             }
 
             override fun onLost(network: Network) {
-                Log.w(TAG, "Lost the accessory's WiFi")
+                if (callback === this) Log.w(TAG, "Lost the accessory's WiFi")
             }
         }
         callback = cb
-        connectivity.requestNetwork(request, cb, handler, JOIN_TIMEOUT_MS)
+        try {
+            connectivity.requestNetwork(request, cb, handler, JOIN_TIMEOUT_MS)
+        } catch (_: RuntimeException) {
+            callback = null
+            answer(null, "network request rejected")
+        }
     }
 
     private fun check(network: Network, caps: NetworkCapabilities?, link: LinkProperties?) {
         if (pending == null || caps == null || link == null) return
         val iface = link.interfaceName ?: return
         if (!hasUsableAddress(link)) return
-        connectivity.bindProcessToNetwork(network)
+        val info = caps.transportInfo as? WifiInfo
+        val observed = info?.ssid?.removeSurrounding("\"")
+        // A broad primary Wi-Fi request can report an unrelated network. Reject
+        // known mismatches; redacted SSIDs remain compatible with Android's permissions.
+        if (observed != null && observed != "<unknown ssid>" && observed != expectedSsid) return
+        if (!connectivity.bindProcessToNetwork(network)) return
         multicast = wifi.createMulticastLock("slipstream").also { it.acquire() }
         answer(iface, mac(iface, caps.transportInfo as? WifiInfo))
     }
@@ -196,13 +221,16 @@ class AccessoryWifi(context: Context, private val handler: Handler) {
     fun leave() {
         pending = null
         connectivity.bindProcessToNetwork(null)
-        multicast?.release()
+        multicast?.let { if (it.isHeld) it.release() }
         multicast = null
-        callback?.let { connectivity.unregisterNetworkCallback(it) }
+        val old = callback
         callback = null
-        primarySsid?.let { ssid ->
-            primarySsid = null
-            SHELL.execute { Variant.leavePrimary(ssid) }
-        }
+        old?.let { try { connectivity.unregisterNetworkCallback(it) } catch (_: IllegalArgumentException) {} }
+        // Even a join whose success callback is still queued may have switched
+        // primary Wi-Fi. Queue the cleanup before any subsequent join.
+        val ssid = primarySsid ?: expectedSsid
+        primarySsid = null
+        expectedSsid = null
+        if (ssid != null) SHELL.execute { Variant.leavePrimary(ssid) }
     }
 }
