@@ -90,6 +90,9 @@ interface IDisplayService {
     /** [launch], asking the app to leave on back: Slipstream's launcher, previewed, does. */
     void launchExitingOnBack(String component) = 29;
 
+    /** TEST29: bounded read-only audio policy diagnostics; no raw dumps or personal data. */
+    String audioDiagnostics() = 30;
+
     /** Shizuku's teardown call. */
     void destroy() = 16777114;
 }
