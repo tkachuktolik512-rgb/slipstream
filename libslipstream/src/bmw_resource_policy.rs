@@ -8,6 +8,30 @@ pub(crate) fn screen_allowed(state: &AirPlayModeState) -> bool {
     state.screen.entity() == EntityEnum::Controller
 }
 
+/// Initial projection must respect a native overlay already present at connection.
+pub(crate) fn initial_screen_candidate(current: &ResourceController) -> Option<ResourceController> {
+    if current.screen.entity() == EntityEnum::Controller { return Some(*current); }
+    // Initial connect is not an explicit driver foreground request. Never take
+    // a borrowed screen or permanent native ownership automatically.
+    if !current.screen.is_unclaimed() { return None; }
+    request_ui(current)
+}
+
+/// Automatic media can only request a genuinely available resource. Borrowed
+/// resources and native calls/speech/navigation must be released first.
+pub(crate) fn initial_media_candidate(current: &ResourceController) -> Option<ResourceController> {
+    if current.screen.entity() != EntityEnum::Controller ||
+        current.phone_call != EntityEnum::None || current.speech.entity != EntityEnum::None ||
+        current.turn_by_turn != EntityEnum::None { return None; }
+    let mut next = *current;
+    if next.main_audio.entity() == EntityEnum::Controller { return Some(next); }
+    if next.main_audio.is_borrowed() ||
+        !next.main_audio.can_take(ResourceTransferPriority::NiceToHave) { return None; }
+    if !next.main_audio.take_by_controller(&Resource::take(ResourceID::MainAudio,
+        ResourceTransferPriority::NiceToHave, ResourceConstraint::Anytime, ResourceConstraint::Anytime)) { return None; }
+    Some(next)
+}
+
 pub(crate) fn media_allowed(state: &AirPlayModeState) -> bool {
     state.main_audio.entity() == EntityEnum::Controller &&
         state.speech.entity == EntityEnum::None && state.phone_call == EntityEnum::None
@@ -270,6 +294,34 @@ mod tests {
         let mut call=controller();
         assert!(!change(&mut call,&request(vec![],vec![AppState::new(AppStateEnum::PhoneCall,true)])).is_error());
         assert!(request_ui(&call).is_none());
+    }
+    #[test]
+    fn bmw29_camera_already_active_at_connection_audio_returns_independently() {
+        let mut m=controller();
+        let camera=Resource::borrow(ResourceID::MainScreen,ResourceTransferPriority::UserInitiated,ResourceConstraint::Never);
+        let audio=Resource::take(ResourceID::MainAudio,ResourceTransferPriority::UserInitiated,
+            ResourceConstraint::Never,ResourceConstraint::Never);
+        assert!(!change(&mut m,&request(vec![camera,audio],vec![])).is_error());
+        let before=m;
+        assert!(initial_screen_candidate(&m).is_none());
+        assert!(initial_media_candidate(&m).is_none());
+        assert_eq!(m,before);
+        assert!(!change(&mut m,&request(vec![Resource::unborrow(ResourceID::MainScreen)],vec![])).is_error());
+        assert!(screen_allowed(&m.serialize_to_state()));
+        assert!(!media_allowed(&m.serialize_to_state()));
+        assert!(initial_media_candidate(&m).is_none());
+        assert!(!change(&mut m,&request(vec![Resource::untake(ResourceID::MainAudio)],vec![])).is_error());
+        assert!(media_allowed(&m.serialize_to_state()));
+        assert!(initial_media_candidate(&m).is_some());
+    }
+    #[test]
+    fn bmw29_media_borrow_cannot_be_taken_automatically() {
+        let mut m=controller();
+        assert!(!change(&mut m,&request(vec![Resource::borrow(ResourceID::MainAudio,
+            ResourceTransferPriority::NiceToHave,ResourceConstraint::Anytime)],vec![])).is_error());
+        assert!(initial_media_candidate(&m).is_none());
+        assert!(!change(&mut m,&request(vec![Resource::unborrow(ResourceID::MainAudio)],vec![])).is_error());
+        assert!(initial_media_candidate(&m).is_some());
     }
     #[test]
     fn invalid_change_preserves_state() {
