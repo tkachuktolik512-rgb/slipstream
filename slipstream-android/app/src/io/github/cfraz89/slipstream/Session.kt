@@ -36,6 +36,9 @@ class Session(
     )
 
     @Volatile private var handle = 0L
+    @Volatile private var closing = false
+    var wifiTimedOut = false
+        private set
     private var phoneObservation: PhoneObservation? = null
     private var video: Video? = null
     /** The [SystemBar]'s height in the stream as built; 0 for none. */
@@ -109,6 +112,7 @@ class Session(
     }
 
     fun stop() {
+        closing = true
         phoneObservation?.close()
         phoneObservation = null
         Native.stopSession(handle)
@@ -125,15 +129,20 @@ class Session(
     }
 
     override fun joinWifi(ssid: String, passphrase: String?, bssid: String?) {
+        if (closing) return
         status("Joining $ssid")
         handler.post {
+            if (closing) return@post
             wifi.join(ssid, passphrase, bssid, object : AccessoryWifi.Result {
                 override fun joined(iface: String, mac: String) {
+                    if (closing) return
                     status("Starting the stream")
                     Native.wifiJoined(handle, iface, mac)
                 }
 
                 override fun failed(reason: String) {
+                    if (closing) return
+                    wifiTimedOut = reason == AccessoryWifi.JOIN_TIMEOUT_REASON
                     status("Couldn't join $ssid: $reason")
                     Native.wifiJoined(handle, null, reason)
                 }
@@ -145,10 +154,12 @@ class Session(
         width: Int, height: Int, fps: Int, viewX: Int, viewY: Int, viewWidth: Int,
         viewHeight: Int, hevc: Boolean,
     ) {
+        if (closing) return
         streamed = true
         status("Streaming at ${width}x$height")
         val v = Video(width, height, fps, viewX, viewY, viewWidth, viewHeight, hevc)
         handler.post {
+            if (closing) return@post
             video = v
             current = this
             open(v)
@@ -232,6 +243,7 @@ class Session(
     }
 
     override fun ended(error: String?) {
+        closing = true
         Log.i(TAG, "Session ended" + if (error == null) "" else ": $error")
         status("Session ended" + (if (error == null) "" else " ($error)") + "; waiting for the head unit")
         handler.post {
@@ -244,7 +256,8 @@ class Session(
             touch = null
             wifi.leave()
             Bluetooth.closeQuietly(socket)
-            listener(this)
+            // Shell Wi-Fi cleanup must finish before the service rearms native startup.
+            AccessoryWifi.afterShell(Runnable { handler.post { listener(this) } })
         }
     }
 }
