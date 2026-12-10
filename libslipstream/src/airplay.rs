@@ -576,6 +576,7 @@ pub async fn run_video_stream(
     let mut waiting_resume_idr=false;
     let mut last_idr:Option<std::time::Instant>=None;
     let mut last_video_state_log=std::time::Instant::now();
+    let mut watchdog=crate::bmw_watchdog::VideoWatchdog::default();
     loop {
         let encoded = match pending.take() {
             Some(frame) => frame,
@@ -599,6 +600,21 @@ pub async fn run_video_stream(
         // Never enqueue new video while the accessory holds the display.
         // Leave the screen guard/keepalive alive; resume on an actual keyframe.
         let allowed = !legacy_bmw || crate::bmw_resource_policy::screen_allowed(&mode_observer.borrow());
+        if legacy_bmw && watchdog.frame(std::time::Instant::now(),allowed) {
+            // Recover only the video component; never take native resources
+            // or restart AA/CarPlay on a watchdog observation.
+            dropped_stale+=screen_guard.discard_pending_video() as u64;
+            for _ in 0..64 {if video_rx.try_recv().is_ok(){dropped_stale+=1;}else{break;}}
+            sent_keyframe=false;
+            requested_keyframe=true;
+            waiting_resume_idr=true;
+            next_pts=None;
+            video_readiness.invalidate();
+            let _=keyframe_tx.try_send(());
+            tracing::warn!(frames_received,frames_sent,dropped_ownership,dropped_full,
+                "BMW TEST 29: watchdog visible encoder stall; requesting fresh IDR/config");
+            continue;
+        }
         if !allowed {
             dropped_ownership+=1;
             video_readiness.invalidate();
@@ -741,6 +757,7 @@ pub async fn run_video_stream(
             tracing::warn!("push_frame error: {err}");
         } else {
             frames_sent += 1;
+            watchdog.submitted(std::time::Instant::now());
             if waiting_resume_idr {
                 waiting_resume_idr=false;
                 tracing::info!("BMW TEST 25: video STREAMING; fresh IDR and config queued");
