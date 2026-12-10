@@ -1,6 +1,7 @@
 package io.github.cfraz89.slipstream
 
 import android.Manifest
+import android.app.role.RoleManager
 import android.content.Context
 import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
@@ -133,8 +134,16 @@ class PhoneObservation(context: Context, private val handle: Long, private val h
             Native.updateTelephony(handle, true, flag(idle), strength ?: -1, registration ?: -1,
                 flag(airplane), carrier, flag(cellular))
             val manageCalls = if (telecom != null) read { telecom.hasManageOngoingCallsPermission() } else null
+            val managed = if (permission && telecom != null) read { telecom.isInManagedCall } else null
+            val dialerRole = read { app.getSystemService(RoleManager::class.java)?.isRoleHeld(RoleManager.ROLE_DIALER) }
+            val coarseName = when (coarse) {
+                TelephonyManager.CALL_STATE_IDLE -> "IDLE"
+                TelephonyManager.CALL_STATE_RINGING -> "RINGING"
+                TelephonyManager.CALL_STATE_OFFHOOK -> "OFFHOOK"
+                else -> "UNKNOWN"
+            }
             observeCommunicationRoute(idle)
-            diagnostic("permission=$permission manageOngoingCalls=$manageCalls callback=${registered != null} idleKnown=${idle != null} busy=${idle == false} " +
+            diagnostic("permission=$permission manageOngoingCalls=$manageCalls dialerRole=$dialerRole managedCall=$managed coarse=$coarseName callback=${registered != null} idleKnown=${idle != null} busy=${idle == false} " +
                 "signalKnown=${strength != null} registrationKnown=${registration != null} carrierKnown=${carrier != null}")
         } catch (_: RuntimeException) {
             Native.updateTelephony(handle, false, -1, -1, -1, -1, null, -1)
@@ -166,6 +175,8 @@ class PhoneObservation(context: Context, private val handle: Long, private val h
         if (lastDiagnostic != value) {
             lastDiagnostic = value
             Log.i(TAG, "BMW TEST 28: telephony observation $value")
+            // No per-call identity or actions are inferred from coarse Telecom state.
+            Log.i(TAG, "BMW TEST 29: Telecom role and coarse state observed; no call control assumed")
         }
     }
 
