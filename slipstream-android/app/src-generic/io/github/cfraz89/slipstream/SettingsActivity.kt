@@ -398,6 +398,13 @@ class SettingsActivity : ComponentActivity() {
         val context = this
         SectionCard(MaterialTheme.colorScheme.surfaceContainer) {
             DeviceRow { revision++ }
+            val audioDiagnostics = Profiles.prefs(context).getBoolean(AudioRoutingDiagnostics.ENABLED, false)
+            ListRow(Leading.Glyph(R.drawable.ic_sl_screen), "Audio routing diagnostics",
+                trailing = { RowSwitch(audioDiagnostics) }) {
+                Profiles.prefs(context).edit().putBoolean(AudioRoutingDiagnostics.ENABLED, !audioDiagnostics).apply()
+                if (!audioDiagnostics) AudioRoutingDiagnostics.request(context)
+                revision++
+            }
             val phone = PhoneObservation.enabled(context)
             ListRow(Leading.Glyph(R.drawable.ic_sl_screen), "Experimental BMW phone status",
                 trailing = { RowSwitch(phone) }) {
