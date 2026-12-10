@@ -127,6 +127,39 @@ class DisplayService(private val context: Context?) : IDisplayService.Stub() {
         }
     }
 
+    override fun audioDiagnostics(): String {
+        // Read only; never grant permissions, change audio policy, focus or volume.
+        fun permission(name: String): String = try {
+            val result = context?.packageManager?.checkPermission(name, SHELL)
+            when (result) {
+                android.content.pm.PackageManager.PERMISSION_GRANTED -> "granted"
+                android.content.pm.PackageManager.PERMISSION_DENIED -> "denied"
+                else -> "unknown"
+            }
+        } catch (_: RuntimeException) { "unknown" }
+        fun summary(service: String): String {
+            val dump = run("dumpsys", "-t", "2", service)
+            val readable = dump.isNotBlank() &&
+                !dump.contains("Permission Denial", ignoreCase = true) &&
+                !dump.contains("Can't find service", ignoreCase = true) &&
+                !dump.contains("DUMP TIMEOUT", ignoreCase = true)
+            if (!readable) return "unavailable"
+            // Fixed observations only. Never return the raw dump, app names,
+            // media titles, client IDs, UIDs, device addresses or focus tokens.
+            return "readable,remoteSubmix=" +
+                (dump.contains("remote_submix", true) || dump.contains("remote submix", true)) +
+                ",audioMix=" + dump.contains("AudioMix", true) +
+                ",focusStack=" + dump.contains("focus stack", true)
+        }
+        return "shellUid=" + android.os.Process.myUid() +
+            " modifyAudioRouting=" + permission("android.permission.MODIFY_AUDIO_ROUTING") +
+            " captureAudioOutput=" + permission("android.permission.CAPTURE_AUDIO_OUTPUT") +
+            " manageOngoingCalls=" + permission("android.permission.MANAGE_ONGOING_CALLS") +
+            " audio=" + summary("audio") +
+            " audioPolicy=" + summary("media.audio_policy") +
+            " mediaSession=" + summary("media_session")
+    }
+
     private var display: VirtualDisplay? = null
     /** Closes the VirtualDevice the display came from, where it did. */
     private var closeDevice: (() -> Unit)? = null
