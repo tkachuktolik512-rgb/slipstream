@@ -1,7 +1,7 @@
-name: BMW TEST 28 - AutoConnect and observed telephony
+name: BMW TEST 29 - Connection and resource recovery
 on:
   push:
-    branches: [bmw-test-28]
+    branches: [bmw-test-29]
   workflow_dispatch:
 permissions:
   contents: read
@@ -76,7 +76,7 @@ jobs:
         run: |
           set -euo pipefail
           unzip -p target/gradle/slipstream/outputs/apk/release/slipstream-release.apk lib/arm64-v8a/libslipstream_android.so > "$RUNNER_TEMP/bmw-native.so"
-          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder" "BMW TEST 10: tunnel control queued" "BMW TEST 10: WiFi peer proof verified" "BMW TEST 10: ChangeModes transaction" "BMW TEST 10: reasserting negotiated modes after tunnel proof" "BMW CHECK: manual guard reset; one attempt permitted" "BMW TEST 12D: audio readiness snapshot (no new SETUP)" "BMW TEST 13B: metadata gate open after stable video and mode acknowledgment" "BMW TEST 13B: subscribed playback metadata queued" "Java_io_github_cfraz89_slipstream_Native_updateNowPlaying" "Java_io_github_cfraz89_slipstream_Native_updateTelephony" "Java_io_github_cfraz89_slipstream_Native_pushMediaAudio" "BMW TEST 22: retaining AltAudio during automatic one-shot MainHighAudio" "BMW TEST 24: media worker failed; preserve control session if transport alive; no retry" "BMW TEST 24: screen yielded; retain CarPlay and audio" "BMW TEST 24: screen returned; request fresh keyframe" "BMW TEST 24: explicit RequestUI modesChanged acknowledged" "BMW TEST 24: RequestSiri unsupported; RTSP 501" "BMW TEST 24: media resource mute transition" "BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released" "BMW TEST 21: SETUP acknowledged; no second RECORD; PCM gate open" "BMW TEST21: first MainHighAudio RTP UDP submission succeeded" "BMW TEST 22: continuous media; no fixed playback deadline" "BMW TEST 22: automatic media request accepted locally" "BMW TEST 23: PCM buffer statistics" "BMW TEST 25: PCM prebuffer ready" "BMW TEST 25: audio scheduler statistics" "BMW TEST 25: video RESOURCE_YIELDED" "BMW TEST 25: video STREAMING; fresh IDR and config queued" "Experimental300" "BMW TEST 23: RTP statistics stream=" "BMW TEST 26: RequestUI RX" "BMW TEST 26: native overlay guard" "BMW TEST 26: RTCP RX" "BMW TEST 26: RTP pacing" "BMW TEST 26: encoder ring" "BMW TEST 26: receiver clock" "BMW TEST 26: NTP timing" "BMW TEST 27: MainHighAudio SETUP latency" "BMW TEST 28: observed telephony update queued; acceptance unconfirmed" "BMW TEST 27: iAP2 telephony parameter" "BMW TEST 27: iAP2 MESSAGES_RECEIVED_FROM_DEVICE telephony support" "BMW TEST20: feedback timeout; waiting for independent SETUP deadline" "BMW TEST20B: media samples per access unit"; do
+          for marker in "BMW TEST 09C: subsequent native connection blocked" "BMW TEST 09C: single audio SETUP" "BMW TEST 09C: video queued for at least 2s after RECORD; audio gate released" "BMW TEST 09C: transmitter closed" "BMW TEST 09B audio control" "BMW TEST 08 AAC encoder" "BMW TEST 10: tunnel control queued" "BMW TEST 10: WiFi peer proof verified" "BMW TEST 10: ChangeModes transaction" "BMW TEST 10: reasserting negotiated modes after tunnel proof" "BMW CHECK: manual guard reset; one attempt permitted" "BMW TEST 12D: audio readiness snapshot (no new SETUP)" "BMW TEST 13B: metadata gate open after stable video and mode acknowledgment" "BMW TEST 13B: subscribed playback metadata queued" "Java_io_github_cfraz89_slipstream_Native_updateNowPlaying" "Java_io_github_cfraz89_slipstream_Native_updateTelephony" "Java_io_github_cfraz89_slipstream_Native_pushMediaAudio" "BMW TEST 22: retaining AltAudio during automatic one-shot MainHighAudio" "BMW TEST 24: media worker failed; preserve control session if transport alive; no retry" "BMW TEST 24: screen yielded; retain CarPlay and audio" "BMW TEST 24: screen returned; request fresh keyframe" "BMW TEST 24: explicit RequestUI modesChanged acknowledged" "BMW TEST 24: RequestSiri unsupported; RTSP 501" "BMW TEST 24: media resource mute transition" "BMW TEST 17B: MainHighAudio SETUP acknowledged; no PCM released" "BMW TEST 21: SETUP acknowledged; no second RECORD; PCM gate open" "BMW TEST21: first MainHighAudio RTP UDP submission succeeded" "BMW TEST 22: continuous media; no fixed playback deadline" "BMW TEST 22: automatic media request accepted locally" "BMW TEST 23: PCM buffer statistics" "BMW TEST 25: PCM prebuffer ready" "BMW TEST 25: audio scheduler statistics" "BMW TEST 25: video RESOURCE_YIELDED" "BMW TEST 25: video STREAMING; fresh IDR and config queued" "Experimental300" "BMW TEST 23: RTP statistics stream=" "BMW TEST 26: RequestUI RX" "BMW TEST 26: native overlay guard" "BMW TEST 26: RTCP RX" "BMW TEST 26: RTP pacing" "BMW TEST 26: encoder ring" "BMW TEST 26: receiver clock" "BMW TEST 26: NTP timing" "BMW TEST 27: MainHighAudio SETUP latency" "BMW TEST 28: observed telephony update queued; acceptance unconfirmed" "BMW TEST 29: watchdog visible encoder stall; requesting fresh IDR/config" "BMW TEST 29: RequestUI scheme diagnostics" "BMW TEST 29: AirPlay resend-family candidate; unverified layout" "BMW TEST 29: initial native screen ownership respected" "BMW TEST 27: iAP2 telephony parameter" "BMW TEST 27: iAP2 MESSAGES_RECEIVED_FROM_DEVICE telephony support" "BMW TEST20: feedback timeout; waiting for independent SETUP deadline" "BMW TEST20B: media samples per access unit"; do
             grep -aFq "$marker" "$RUNNER_TEMP/bmw-native.so" || { echo "Missing native marker: $marker"; exit 1; }
           done
       - name: Verify packaged Android Auto diagnostic markers
@@ -85,7 +85,7 @@ jobs:
           import zipfile
           with zipfile.ZipFile("target/gradle/slipstream/outputs/apk/release/slipstream-release.apk") as apk:
               dex = b"".join(apk.read(n) for n in apk.namelist() if n.startswith("classes") and n.endswith(".dex"))
-              for marker in (b"BMW TEST 17B: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; gated bridge", b"BMW TEST 17A: AA MEDIA start session=", b"nonzeroSamples=", b"ackFailures=", b"forwarded=", b"TEST23 AA phase VERSION_REQUEST", b"TEST23 AA cleanup complete", b"TEST23 AA focus response=", b"TEST25 AA focus loss; stale PCM flushed", b"intentional display close or source switch", b"TEST27 AA read timeout phase=", b"TEST27 AA retry delay generation=", b"BMW TEST 28: HFP route observation", b"BMW TEST 28: telephony observation"):
+              for marker in (b"BMW TEST 17B: offer AA MEDIA channel 4 PCM 48000 Hz 16-bit stereo; gated bridge", b"BMW TEST 17A: AA MEDIA start session=", b"nonzeroSamples=", b"ackFailures=", b"forwarded=", b"TEST23 AA phase VERSION_REQUEST", b"TEST23 AA cleanup complete", b"TEST23 AA focus response=", b"TEST25 AA focus loss; stale PCM flushed", b"intentional display close or source switch", b"TEST27 AA read timeout phase=", b"TEST27 AA retry delay generation=", b"BMW TEST 28: HFP route observation", b"BMW TEST 28: telephony observation", b"BMW TEST 29: Wi-Fi timeout recovery; cleaned session rearmed", b"BMW TEST 29: audio routing diagnostics", b"BMW TEST 29: Telecom role and coarse state observed"):
                   assert marker in dex, f"Missing diagnostic marker: {marker!r}"
               assert b"Audio trial TEST 21 (parked only)" not in dex
               assert b"io.github.cfraz89.slipstream.AUDIO_PROBE17B" not in dex
@@ -99,13 +99,13 @@ jobs:
         run: |
           set -euo pipefail
           apk=target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-          printf 'commit=%s\nversion=0.6.1-bmw-test28\nMainHighAudio=1000ms\nAltAudio=100ms\nPCM=200/300ms\n' "$GITHUB_SHA" > target/bmw28-build-info.txt
-          sha256sum "$apk" >> target/bmw28-build-info.txt
-          cat target/bmw28-build-info.txt
+          printf 'commit=%s\nversion=0.6.1-bmw-test29\nMainHighAudio=1000ms\nAltAudio=100ms\nPCM=200/300ms\n' "$GITHUB_SHA" > target/bmw29-build-info.txt
+          sha256sum "$apk" >> target/bmw29-build-info.txt
+          cat target/bmw29-build-info.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: Slipstream-BMW-TEST28
+          name: Slipstream-BMW-TEST29
           path: |
             target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-            target/bmw28-build-info.txt
+            target/bmw29-build-info.txt
           if-no-files-found: error
