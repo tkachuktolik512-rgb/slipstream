@@ -1087,6 +1087,8 @@ async fn handle_accessory_commands(
                     Some("nowmusic:")=>"nowmusic:",Some("carplay:")=>"carplay:",
                     Some(_)=>"other_nonempty",
                 };
+                let (scheme,protocol_only)=crate::bmw_resource_policy::diagnostic_url(url);
+                tracing::info!(?scheme,?protocol_only,url_bytes=url.map(str::len),"BMW TEST 29: RequestUI scheme diagnostics");
                 tracing::info!(url_kind,url_bytes=url.map(str::len),foreground,pending_ui=pending_ui.is_some(),
                     native_overlay_pending=native_overlay.blocks_ui(),state=?modes.serialize_to_state(),"BMW TEST 26: RequestUI RX");
                 if !foreground {
