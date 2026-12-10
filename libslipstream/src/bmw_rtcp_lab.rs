@@ -22,7 +22,11 @@ fn bmw26_rtcp_generic_nack_and_length(){
 #[test]
 fn bmw26_unknown_16_byte_packet_not_guessed(){
     let data=[0x80,0xd5,0,3,0,0,0,0,0,1,0,2,0xab,0xcd,0xef,0xff];
-    assert!(bmw_decode_control(&data).is_none());
+    // The exact observed family is classified as unknown, never decoded
+    // as a retransmission request with invented sequence/count.
+    assert_eq!(bmw_decode_control(&data),Some(BmwControlPacket::Unknown{packet_type:0xd5,bytes:16}));
+    let mut invalid=data;invalid[3]=4;assert!(bmw_decode_control(&invalid).is_none());
+    assert!(bmw_decode_control(&data[..15]).is_none());
     assert_eq!(bmw_control_header_hex(&data),"80d50003");
     assert_eq!(bmw_control_header_hex(&[0x12,0x34,0x56,0x78]),"non-v2");
     for n in 0..4{assert!(bmw_decode_control(&data[..n]).is_none());}
