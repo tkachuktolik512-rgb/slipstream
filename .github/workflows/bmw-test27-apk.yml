@@ -1,7 +1,7 @@
-name: BMW TEST 29 - Connection and resource recovery
+name: BMW TEST 29R - Correct resource negotiation
 on:
   push:
-    branches: [bmw-test-29]
+    branches: [bmw-test-29r]
   workflow_dispatch:
 permissions:
   contents: read
@@ -99,13 +99,13 @@ jobs:
         run: |
           set -euo pipefail
           apk=target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-          printf 'commit=%s\nversion=0.6.1-bmw-test29\nMainHighAudio=1000ms\nAltAudio=100ms\nPCM=200/300ms\n' "$GITHUB_SHA" > target/bmw29-build-info.txt
-          sha256sum "$apk" >> target/bmw29-build-info.txt
-          cat target/bmw29-build-info.txt
+          printf 'commit=%s\nversion=0.6.1-bmw-test29r\nMainHighAudio=1000ms\nAltAudio=100ms\nPCM=200/300ms\n' "$GITHUB_SHA" > target/bmw29r-build-info.txt
+          sha256sum "$apk" >> target/bmw29r-build-info.txt
+          cat target/bmw29r-build-info.txt
       - uses: actions/upload-artifact@v7
         with:
-          name: Slipstream-BMW-TEST29
+          name: Slipstream-BMW-TEST29R
           path: |
             target/gradle/slipstream/outputs/apk/release/slipstream-release.apk
-            target/bmw29-build-info.txt
+            target/bmw29r-build-info.txt
           if-no-files-found: error
